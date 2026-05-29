@@ -127,24 +127,188 @@ def safe_float(x, default=np.nan):
 
 
 # =========================
-# 2. AKShare 数据读取
+# 2. A股数据读取：AKShare + 东方财富直连 fallback
 # =========================
 
+def get_eastmoney_secid(symbol: str) -> str:
+    """
+    东方财富 secid 规则：
+    上海主板 / 科创板通常为 1.xxxxxx
+    深圳主板 / 创业板通常为 0.xxxxxx
+
+    常见：
+    600519 -> 1.600519
+    601318 -> 1.601318
+    688xxx -> 1.688xxx
+    000001 -> 0.000001
+    002415 -> 0.002415
+    300750 -> 0.300750
+    """
+    symbol = normalize_symbol(symbol)
+
+    if symbol.startswith(("5", "6", "9")):
+        return f"1.{symbol}"
+
+    return f"0.{symbol}"
+
+
+def get_eastmoney_adjust_code(adjust_label: str) -> str:
+    """
+    东方财富复权参数：
+    0 = 不复权
+    1 = 前复权
+    2 = 后复权
+    """
+    if adjust_label == "前复权":
+        return "1"
+    if adjust_label == "后复权":
+        return "2"
+    return "0"
+
+
 @lru_cache(maxsize=256)
-def fetch_ashare_daily_cached(
+def fetch_eastmoney_daily_cached(
     symbol: str,
     start_date: str,
     end_date: str,
-    adjust: str
+    adjust_label: str
+) -> pd.DataFrame:
+    """
+    直接访问东方财富 K 线接口。
+    作为 AKShare 失败时的 fallback。
+    """
+    import requests
+
+    symbol = normalize_symbol(symbol)
+    start_date = normalize_date(start_date)
+    end_date = normalize_date(end_date)
+
+    secid = get_eastmoney_secid(symbol)
+    fqt = get_eastmoney_adjust_code(adjust_label)
+
+    url = "https://push2his.eastmoney.com/api/qt/stock/kline/get"
+
+    params = {
+        "secid": secid,
+        "fields1": "f1,f2,f3,f4,f5,f6",
+        "fields2": "f51,f52,f53,f54,f55,f56,f57,f58,f59,f60,f61",
+        "klt": "101",
+        "fqt": fqt,
+        "beg": start_date,
+        "end": end_date,
+        "ut": "fa5fd1943c7b386f172d6893dbfba10b"
+    }
+
+    headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) "
+            "Chrome/124.0 Safari/537.36"
+        ),
+        "Referer": "https://quote.eastmoney.com/"
+    }
+
+    response = requests.get(
+        url,
+        params=params,
+        headers=headers,
+        timeout=20
+    )
+
+    response.raise_for_status()
+
+    payload = response.json()
+
+    if payload is None or "data" not in payload or payload["data"] is None:
+        raise ValueError(f"东方财富未返回 {symbol} 的行情数据。")
+
+    klines = payload["data"].get("klines", [])
+
+    if not klines:
+        raise ValueError(f"东方财富返回空 K 线：{symbol}。")
+
+    rows = []
+
+    for item in klines:
+        parts = item.split(",")
+
+        if len(parts) < 11:
+            continue
+
+        rows.append({
+            "date": parts[0],
+            "open": safe_float(parts[1]),
+            "close": safe_float(parts[2]),
+            "high": safe_float(parts[3]),
+            "low": safe_float(parts[4]),
+            "volume": safe_float(parts[5]),
+            "amount": safe_float(parts[6]),
+            "amplitude": safe_float(parts[7]),
+            "pct_chg": safe_float(parts[8]),
+            "change": safe_float(parts[9]),
+            "turnover": safe_float(parts[10]),
+            "symbol": symbol
+        })
+
+    df = pd.DataFrame(rows)
+
+    if df.empty:
+        raise ValueError(f"东方财富解析后数据为空：{symbol}。")
+
+    df["date"] = pd.to_datetime(df["date"])
+    df["symbol"] = df["symbol"].astype(str).str.zfill(6)
+
+    numeric_cols = [
+        "open",
+        "high",
+        "low",
+        "close",
+        "volume",
+        "amount",
+        "amplitude",
+        "pct_chg",
+        "change",
+        "turnover"
+    ]
+
+    for col in numeric_cols:
+        df[col] = pd.to_numeric(df[col], errors="coerce")
+
+    df = df.sort_values("date").reset_index(drop=True)
+    df = df.dropna(subset=["open", "high", "low", "close"])
+
+    if len(df) < 80:
+        raise ValueError(f"东方财富返回数据过少：{symbol}，仅 {len(df)} 行。")
+
+    df.attrs["source"] = "Eastmoney Direct API"
+
+    return df
+
+
+@lru_cache(maxsize=256)
+def fetch_akshare_daily_cached(
+    symbol: str,
+    start_date: str,
+    end_date: str,
+    adjust_label: str
 ) -> pd.DataFrame:
     """
     使用 AKShare 读取 A 股日线。
+    如果 Hugging Face Space 到国内数据源网络不稳定，这个函数可能失败。
     """
     import akshare as ak
 
     symbol = normalize_symbol(symbol)
     start_date = normalize_date(start_date)
     end_date = normalize_date(end_date)
+
+    adjust_map = {
+        "前复权": "qfq",
+        "后复权": "hfq",
+        "不复权": ""
+    }
+
+    adjust = adjust_map.get(adjust_label, "qfq")
 
     df = ak.stock_zh_a_hist(
         symbol=symbol,
@@ -179,7 +343,7 @@ def fetch_ashare_daily_cached(
 
     if missing_cols:
         raise ValueError(
-            f"{symbol} 行情字段缺失：{missing_cols}。当前字段为：{list(df.columns)}"
+            f"AKShare 行情字段缺失：{missing_cols}。当前字段为：{list(df.columns)}"
         )
 
     if "symbol" not in df.columns:
@@ -189,8 +353,16 @@ def fetch_ashare_daily_cached(
     df["date"] = pd.to_datetime(df["date"])
 
     numeric_cols = [
-        "open", "high", "low", "close", "volume",
-        "amount", "amplitude", "pct_chg", "change", "turnover"
+        "open",
+        "high",
+        "low",
+        "close",
+        "volume",
+        "amount",
+        "amplitude",
+        "pct_chg",
+        "change",
+        "turnover"
     ]
 
     for col in numeric_cols:
@@ -201,7 +373,9 @@ def fetch_ashare_daily_cached(
     df = df.dropna(subset=["open", "high", "low", "close"])
 
     if len(df) < 80:
-        raise ValueError(f"{symbol} 可用数据过少，仅 {len(df)} 行。")
+        raise ValueError(f"AKShare 返回数据过少：{symbol}，仅 {len(df)} 行。")
+
+    df.attrs["source"] = "AKShare"
 
     return df
 
@@ -212,22 +386,57 @@ def fetch_ashare_daily(
     end_date: str,
     adjust_label: str
 ) -> pd.DataFrame:
-    adjust_map = {
-        "前复权": "qfq",
-        "后复权": "hfq",
-        "不复权": ""
-    }
+    """
+    统一行情读取入口。
 
-    adjust = adjust_map.get(adjust_label, "qfq")
+    优先：
+    1. AKShare
+    2. 东方财富直连 fallback
 
-    df = fetch_ashare_daily_cached(
-        normalize_symbol(symbol),
-        normalize_date(start_date),
-        normalize_date(end_date),
-        adjust
-    ).copy()
+    如果两者都失败，返回详细错误。
+    """
+    validate_date_range(start_date, end_date)
 
-    return df
+    symbol = normalize_symbol(symbol)
+    start_date = normalize_date(start_date)
+    end_date = normalize_date(end_date)
+
+    akshare_error = None
+    eastmoney_error = None
+
+    try:
+        df = fetch_akshare_daily_cached(
+            symbol=symbol,
+            start_date=start_date,
+            end_date=end_date,
+            adjust_label=adjust_label
+        )
+        return df.copy()
+
+    except Exception as e:
+        akshare_error = str(e)
+
+    try:
+        df = fetch_eastmoney_daily_cached(
+            symbol=symbol,
+            start_date=start_date,
+            end_date=end_date,
+            adjust_label=adjust_label
+        )
+        return df.copy()
+
+    except Exception as e:
+        eastmoney_error = str(e)
+
+    raise ValueError(
+        "真实行情读取失败。\n"
+        f"股票代码：{symbol}\n"
+        f"日期区间：{start_date} - {end_date}\n"
+        f"复权方式：{adjust_label}\n\n"
+        f"AKShare 错误：{akshare_error}\n\n"
+        f"东方财富直连错误：{eastmoney_error}\n\n"
+        "可能原因：Hugging Face Space 当前运行在海外环境，访问国内行情源不稳定。"
+    )
 
 
 def fetch_stock_pool_data(
@@ -260,11 +469,14 @@ def fetch_stock_pool_data(
                 adjust_label=adjust_label
             )
 
+            source = df.attrs.get("source", "Unknown")
+
             rows.append(df)
 
             logs.append({
                 "股票代码": symbol,
                 "状态": "成功",
+                "数据源": source,
                 "行数": len(df),
                 "开始日期": str(df["date"].min().date()),
                 "结束日期": str(df["date"].max().date()),
@@ -275,6 +487,7 @@ def fetch_stock_pool_data(
             logs.append({
                 "股票代码": symbol,
                 "状态": "失败",
+                "数据源": "",
                 "行数": 0,
                 "开始日期": "",
                 "结束日期": "",
@@ -282,7 +495,7 @@ def fetch_stock_pool_data(
             })
 
     if not rows:
-        raise ValueError("股票池没有任何一只股票成功读取。")
+        raise ValueError("股票池没有任何一只股票成功读取。请先用单股数据源检查测试 600519 或 000001。")
 
     panel = pd.concat(rows, axis=0, ignore_index=True)
     panel = panel.sort_values(["date", "symbol"]).reset_index(drop=True)
@@ -290,7 +503,6 @@ def fetch_stock_pool_data(
     log_df = pd.DataFrame(logs)
 
     return panel, log_df
-
 
 # =========================
 # 3. 因子工程
