@@ -36,6 +36,25 @@ def to_akshare_stock_symbol(symbol: str) -> str:
     return f"sz{symbol}"
 
 
+def filter_dataframe_date_range(
+    df: pd.DataFrame,
+    start_date: str,
+    end_date: str,
+) -> pd.DataFrame:
+    if df is None or df.empty:
+        return df
+
+    out = df.copy()
+    date_col = next((col for col in ("date", "日期") if col in out.columns), None)
+    if date_col is None:
+        return out
+
+    start = pd.to_datetime(normalize_date(start_date), format="%Y%m%d")
+    end = pd.to_datetime(normalize_date(end_date), format="%Y%m%d")
+    out[date_col] = pd.to_datetime(out[date_col], errors="coerce")
+    return out[(out[date_col] >= start) & (out[date_col] <= end)].copy()
+
+
 def is_probable_etf(symbol: str) -> bool:
     symbol = normalize_symbol(symbol)
     if symbol.startswith((

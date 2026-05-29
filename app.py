@@ -365,6 +365,25 @@ def is_probable_etf(symbol: str) -> bool:
     return False
 
 
+def filter_dataframe_date_range(
+    df: pd.DataFrame,
+    start_date: str,
+    end_date: str,
+) -> pd.DataFrame:
+    if df is None or df.empty:
+        return df
+
+    out = df.copy()
+    date_col = next((col for col in ("date", "日期") if col in out.columns), None)
+    if date_col is None:
+        return out
+
+    start = pd.to_datetime(normalize_date(start_date), format="%Y%m%d")
+    end = pd.to_datetime(normalize_date(end_date), format="%Y%m%d")
+    out[date_col] = pd.to_datetime(out[date_col], errors="coerce")
+    return out[(out[date_col] >= start) & (out[date_col] <= end)].copy()
+
+
 def map_adjust_label_for_stock(adjust_label: str) -> str:
     if adjust_label == "前复权":
         return "qfq"
@@ -802,37 +821,71 @@ class DataAgent:
         end_date = normalize_date(end_date)
         adjust = map_adjust_label_for_stock(adjust_label)
 
-        last_error = None
-
-        for attempt in range(1, self.config.retry_times + 1):
-            try:
-                df = ak.stock_zh_a_daily(
+        stock_sources = [
+            (
+                "ak.stock_zh_a_hist",
+                lambda: ak.stock_zh_a_hist(
+                    symbol=symbol,
+                    period="daily",
+                    start_date=start_date,
+                    end_date=end_date,
+                    adjust=adjust,
+                ),
+            ),
+            (
+                "ak.stock_zh_a_daily",
+                lambda: ak.stock_zh_a_daily(
                     symbol=ak_symbol,
                     start_date=start_date,
                     end_date=end_date,
-                    adjust=adjust
-                )
+                    adjust=adjust,
+                ),
+            ),
+            (
+                "ak.stock_zh_a_hist_tx",
+                lambda: ak.stock_zh_a_hist_tx(
+                    symbol=ak_symbol,
+                    start_date=start_date,
+                    end_date=end_date,
+                    adjust=adjust,
+                ),
+            ),
+        ]
 
-                df = self.standardize_dataframe(df, symbol, asset_type="股票")
+        last_error = None
+        errors: List[str] = []
 
-                if len(df) < self.config.min_rows:
-                    raise ValueError(f"{symbol} 可用数据过少，仅 {len(df)} 行。")
+        for source_name, fetcher in stock_sources:
+            for attempt in range(1, self.config.retry_times + 1):
+                try:
+                    df = fetcher()
+                    if df is None or df.empty:
+                        raise ValueError(f"{symbol} 返回空数据")
 
-                df.attrs["source"] = "ak.stock_zh_a_daily"
-                df.attrs["asset_type"] = "股票"
-                df.attrs["ak_symbol"] = ak_symbol
-                return df
+                    df = self.standardize_dataframe(df, symbol, asset_type="股票")
 
-            except Exception as e:
-                last_error = e
-                if attempt < self.config.retry_times:
-                    time.sleep(self.config.retry_backoff_seconds * attempt)
+                    if len(df) < self.config.min_rows:
+                        raise ValueError(f"{symbol} 可用数据过少，仅 {len(df)} 行。")
 
+                    df.attrs["source"] = source_name
+                    df.attrs["asset_type"] = "股票"
+                    df.attrs["ak_symbol"] = ak_symbol
+                    return df
+
+                except Exception as e:
+                    last_error = e
+                    if attempt >= self.config.retry_times:
+                        errors.append(f"{source_name}: {type(e).__name__}: {e}")
+                    if attempt < self.config.retry_times:
+                        time.sleep(self.config.retry_backoff_seconds * attempt)
+
+        detail = "\n".join(errors[-4:]) if errors else f"{type(last_error).__name__}: {last_error}"
         raise ValueError(
             "股票日线读取失败。\n"
             f"股票代码：{symbol}\n"
             f"AKShare代码：{ak_symbol}\n"
-            f"最后错误：{type(last_error).__name__}: {str(last_error)}"
+            f"已尝试：{', '.join(name for name, _ in stock_sources)}\n"
+            f"错误摘要：\n{detail}"
         )
 
     def fetch_etf_daily(
@@ -845,41 +898,85 @@ class DataAgent:
         import akshare as ak
 
         symbol = normalize_symbol(symbol)
+        ak_symbol = to_akshare_stock_symbol(symbol)
         start_date = normalize_date(start_date)
         end_date = normalize_date(end_date)
         adjust = map_adjust_label_for_etf(adjust_label)
 
-        last_error = None
-
-        for attempt in range(1, self.config.retry_times + 1):
-            try:
-                df = ak.fund_etf_hist_em(
+        sources = [
+            (
+                "ak.fund_etf_hist_em",
+                lambda: ak.fund_etf_hist_em(
                     symbol=symbol,
                     period="daily",
                     start_date=start_date,
                     end_date=end_date,
-                    adjust=adjust
-                )
+                    adjust=adjust,
+                ),
+            ),
+            (
+                "ak.stock_zh_a_hist",
+                lambda: ak.stock_zh_a_hist(
+                    symbol=symbol,
+                    period="daily",
+                    start_date=start_date,
+                    end_date=end_date,
+                    adjust=adjust,
+                ),
+            ),
+            (
+                "ak.fund_etf_hist_sina",
+                lambda: filter_dataframe_date_range(
+                    ak.fund_etf_hist_sina(symbol=ak_symbol),
+                    start_date,
+                    end_date,
+                ),
+            ),
+            (
+                "ak.stock_zh_a_hist_tx",
+                lambda: ak.stock_zh_a_hist_tx(
+                    symbol=ak_symbol,
+                    start_date=start_date,
+                    end_date=end_date,
+                    adjust=adjust,
+                ),
+            ),
+        ]
 
-                df = self.standardize_dataframe(df, symbol, asset_type="ETF")
+        last_error = None
+        errors: List[str] = []
 
-                if len(df) < self.config.min_rows:
-                    raise ValueError(f"{symbol} ETF 可用数据过少，仅 {len(df)} 行。")
+        for source_name, fetcher in sources:
+            for attempt in range(1, self.config.retry_times + 1):
+                try:
+                    df = fetcher()
+                    if df is None or df.empty:
+                        raise ValueError(f"{symbol} 返回空数据")
 
-                df.attrs["source"] = "ak.fund_etf_hist_em"
-                df.attrs["asset_type"] = "ETF"
-                df.attrs["ak_symbol"] = symbol
-                return df
+                    df = self.standardize_dataframe(df, symbol, asset_type="ETF")
 
-            except Exception as e:
-                last_error = e
-                if attempt < self.config.retry_times:
-                    time.sleep(self.config.retry_backoff_seconds * attempt)
+                    if len(df) < self.config.min_rows:
+                        raise ValueError(f"{symbol} ETF 可用数据过少，仅 {len(df)} 行。")
 
+                    df.attrs["source"] = source_name
+                    df.attrs["asset_type"] = "ETF"
+                    df.attrs["ak_symbol"] = ak_symbol
+                    return df
+
+                except Exception as e:
+                    last_error = e
+                    if attempt >= self.config.retry_times:
+                        errors.append(f"{source_name}: {type(e).__name__}: {e}")
+                    if attempt < self.config.retry_times:
+                        time.sleep(self.config.retry_backoff_seconds * attempt)
+
+        detail = "\n".join(errors[-4:]) if errors else f"{type(last_error).__name__}: {last_error}"
         raise ValueError(
             "ETF日线读取失败。\n"
             f"ETF代码：{symbol}\n"
-            f"最后错误：{type(last_error).__name__}: {str(last_error)}"
+            f"AKShare代码：{ak_symbol}\n"
+            f"已尝试：{', '.join(name for name, _ in sources)}\n"
+            f"错误摘要：\n{detail}"
         )
 
     def fetch_daily(
@@ -900,10 +997,7 @@ class DataAgent:
             return cached_df
 
         if is_probable_etf(symbol):
-            try:
-                df = self.fetch_etf_daily(symbol, start_date, end_date, adjust_label)
-            except Exception:
-                df = self.fetch_stock_daily(symbol, start_date, end_date, adjust_label)
+            df = self.fetch_etf_daily(symbol, start_date, end_date, adjust_label)
         else:
             df = self.fetch_stock_daily(symbol, start_date, end_date, adjust_label)
 

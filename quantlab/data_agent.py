@@ -8,6 +8,7 @@ import pandas as pd
 
 from quantlab.config import DataConfig, RAW_CACHE_DIR
 from quantlab.utils import (
+    filter_dataframe_date_range,
     is_probable_etf,
     map_adjust_label,
     normalize_date,
@@ -45,12 +46,12 @@ class DataAgent:
                     out["date"] = out[candidate]
                     break
 
-        required = ["date", "open", "high", "low", "close", "volume"]
+        required = ["date", "open", "high", "low", "close"]
         missing = [c for c in required if c not in out.columns]
         if missing:
             raise ValueError(f"{symbol} 缺少字段 {missing}，当前列：{list(out.columns)}")
 
-        for col in ("amount", "turnover"):
+        for col in ("volume", "amount", "turnover"):
             if col not in out.columns:
                 out[col] = pd.NA
 
@@ -63,6 +64,35 @@ class DataAgent:
         out = out.sort_values("date").dropna(subset=["close"]).reset_index(drop=True)
         return out
 
+    def _fetch_with_sources(
+        self,
+        symbol: str,
+        asset_type: str,
+        sources: List[tuple],
+    ) -> pd.DataFrame:
+        last_error: Optional[Exception] = None
+        errors: List[str] = []
+
+        for source_name, fetcher in sources:
+            for attempt in range(self.config.retry_times):
+                try:
+                    df = fetcher()
+                    if df is None or df.empty:
+                        raise ValueError(f"{symbol} 返回空数据")
+                    out = self.standardize_dataframe(df, symbol, asset_type)
+                    if len(out) < self.config.min_rows:
+                        raise ValueError(f"{symbol} 数据过少：{len(out)} 行")
+                    out.attrs["source"] = source_name
+                    return out
+                except Exception as exc:
+                    last_error = exc
+                    if attempt + 1 >= self.config.retry_times:
+                        errors.append(f"{source_name}: {type(exc).__name__}: {exc}")
+                    sleep_retry(attempt + 1, self.config.retry_backoff_seconds)
+
+        detail = "\n".join(errors[-4:]) if errors else str(last_error)
+        raise RuntimeError(f"{asset_type} {symbol} 下载失败：{detail}")
+
     def fetch_stock_daily(
         self, symbol: str, start_date: str, end_date: str, adjust_label: str
     ) -> pd.DataFrame:
@@ -73,25 +103,41 @@ class DataAgent:
         start_date = normalize_date(start_date)
         end_date = normalize_date(end_date)
         adjust = map_adjust_label(adjust_label)
-        last_error: Optional[Exception] = None
 
-        for attempt in range(self.config.retry_times):
-            try:
-                df = ak.stock_zh_a_daily(
-                    symbol=ak_symbol,
-                    start_date=start_date,
-                    end_date=end_date,
-                    adjust=adjust,
-                )
-                out = self.standardize_dataframe(df, symbol, "股票")
-                if len(out) < self.config.min_rows:
-                    raise ValueError(f"{symbol} 数据过少：{len(out)} 行")
-                return out
-            except Exception as exc:
-                last_error = exc
-                sleep_retry(attempt + 1, self.config.retry_backoff_seconds)
-
-        raise RuntimeError(f"股票 {symbol} 下载失败：{last_error}")
+        return self._fetch_with_sources(
+            symbol,
+            "股票",
+            [
+                (
+                    "ak.stock_zh_a_hist",
+                    lambda: ak.stock_zh_a_hist(
+                        symbol=symbol,
+                        period="daily",
+                        start_date=start_date,
+                        end_date=end_date,
+                        adjust=adjust,
+                    ),
+                ),
+                (
+                    "ak.stock_zh_a_daily",
+                    lambda: ak.stock_zh_a_daily(
+                        symbol=ak_symbol,
+                        start_date=start_date,
+                        end_date=end_date,
+                        adjust=adjust,
+                    ),
+                ),
+                (
+                    "ak.stock_zh_a_hist_tx",
+                    lambda: ak.stock_zh_a_hist_tx(
+                        symbol=ak_symbol,
+                        start_date=start_date,
+                        end_date=end_date,
+                        adjust=adjust,
+                    ),
+                ),
+            ],
+        )
 
     def fetch_etf_daily(
         self, symbol: str, start_date: str, end_date: str, adjust_label: str
@@ -99,29 +145,54 @@ class DataAgent:
         import akshare as ak
 
         symbol = normalize_symbol(symbol)
+        ak_symbol = to_akshare_stock_symbol(symbol)
         start_date = normalize_date(start_date)
         end_date = normalize_date(end_date)
         adjust = map_adjust_label(adjust_label)
-        last_error: Optional[Exception] = None
 
-        for attempt in range(self.config.retry_times):
-            try:
-                df = ak.fund_etf_hist_em(
-                    symbol=symbol,
-                    period="daily",
-                    start_date=start_date,
-                    end_date=end_date,
-                    adjust=adjust,
-                )
-                out = self.standardize_dataframe(df, symbol, "ETF")
-                if len(out) < self.config.min_rows:
-                    raise ValueError(f"{symbol} ETF 数据过少：{len(out)} 行")
-                return out
-            except Exception as exc:
-                last_error = exc
-                sleep_retry(attempt + 1, self.config.retry_backoff_seconds)
-
-        raise RuntimeError(f"ETF {symbol} 下载失败：{last_error}")
+        return self._fetch_with_sources(
+            symbol,
+            "ETF",
+            [
+                (
+                    "ak.fund_etf_hist_em",
+                    lambda: ak.fund_etf_hist_em(
+                        symbol=symbol,
+                        period="daily",
+                        start_date=start_date,
+                        end_date=end_date,
+                        adjust=adjust,
+                    ),
+                ),
+                (
+                    "ak.stock_zh_a_hist",
+                    lambda: ak.stock_zh_a_hist(
+                        symbol=symbol,
+                        period="daily",
+                        start_date=start_date,
+                        end_date=end_date,
+                        adjust=adjust,
+                    ),
+                ),
+                (
+                    "ak.fund_etf_hist_sina",
+                    lambda: filter_dataframe_date_range(
+                        ak.fund_etf_hist_sina(symbol=ak_symbol),
+                        start_date,
+                        end_date,
+                    ),
+                ),
+                (
+                    "ak.stock_zh_a_hist_tx",
+                    lambda: ak.stock_zh_a_hist_tx(
+                        symbol=ak_symbol,
+                        start_date=start_date,
+                        end_date=end_date,
+                        adjust=adjust,
+                    ),
+                ),
+            ],
+        )
 
     def fetch_daily(
         self, symbol: str, start_date: str, end_date: str, adjust_label: str
@@ -132,10 +203,7 @@ class DataAgent:
             return pd.read_parquet(cache_path)
 
         if is_probable_etf(symbol):
-            try:
-                df = self.fetch_etf_daily(symbol, start_date, end_date, adjust_label)
-            except Exception:
-                df = self.fetch_stock_daily(symbol, start_date, end_date, adjust_label)
+            df = self.fetch_etf_daily(symbol, start_date, end_date, adjust_label)
         else:
             df = self.fetch_stock_daily(symbol, start_date, end_date, adjust_label)
 
