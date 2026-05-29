@@ -20,8 +20,18 @@ TRADING_DAYS_PER_YEAR = 252
 # =========================
 
 def normalize_symbol(symbol: str) -> str:
+    """
+    标准化 A 股代码。
+    支持：
+    000001
+    600519
+    sz000001
+    sh600519
+    000001.SZ
+    600519.SH
+    """
     if symbol is None:
-        return "000001"
+        raise ValueError("股票代码不能为空。")
 
     symbol = str(symbol).strip().lower()
     symbol = symbol.replace("sh", "")
@@ -31,12 +41,19 @@ def normalize_symbol(symbol: str) -> str:
     symbol = symbol.zfill(6)
 
     if len(symbol) != 6 or not symbol.isdigit():
-        raise ValueError("股票代码格式错误，请输入 6 位 A 股代码，例如 000001、600519。")
+        raise ValueError(f"股票代码格式错误：{symbol}。请输入 6 位 A 股代码。")
 
     return symbol
 
 
 def normalize_date(date_text: str) -> str:
+    """
+    统一为 YYYYMMDD。
+    支持：
+    20240101
+    2024-01-01
+    2024/01/01
+    """
     if date_text is None or str(date_text).strip() == "":
         raise ValueError("日期不能为空。")
 
@@ -44,30 +61,45 @@ def normalize_date(date_text: str) -> str:
     text = text.replace("-", "").replace("/", "")
 
     if len(text) != 8 or not text.isdigit():
-        raise ValueError("日期格式错误，请使用 YYYYMMDD 或 YYYY-MM-DD，例如 20240101。")
+        raise ValueError("日期格式错误。请使用 YYYYMMDD 或 YYYY-MM-DD。")
 
     return text
 
 
-def parse_date_to_timestamp(date_text: str) -> pd.Timestamp:
-    return pd.to_datetime(normalize_date(date_text), format="%Y%m%d")
-
-
 def validate_date_range(start_date: str, end_date: str):
-    start_ts = parse_date_to_timestamp(start_date)
-    end_ts = parse_date_to_timestamp(end_date)
+    start_ts = pd.to_datetime(normalize_date(start_date), format="%Y%m%d")
+    end_ts = pd.to_datetime(normalize_date(end_date), format="%Y%m%d")
 
     if start_ts >= end_ts:
         raise ValueError("开始日期必须早于结束日期。")
 
-    if (end_ts - start_ts).days < 120:
-        raise ValueError("日期区间太短，建议至少覆盖 120 个自然日。")
+    if (end_ts - start_ts).days < 180:
+        raise ValueError("日期区间太短。横截面因子策略建议至少覆盖 180 个自然日。")
 
 
-def calculate_max_drawdown(nav: pd.Series) -> float:
-    running_max = nav.cummax()
-    drawdown = nav / running_max - 1
-    return float(drawdown.min())
+def parse_symbol_list(symbol_text: str) -> List[str]:
+    if symbol_text is None or str(symbol_text).strip() == "":
+        return [
+            "000001", "000333", "000858", "002415", "300750",
+            "600036", "600276", "600519", "601318", "601888"
+        ]
+
+    text = str(symbol_text)
+    text = text.replace("，", ",")
+    text = text.replace("\n", ",")
+
+    symbols = []
+    for item in text.split(","):
+        item = item.strip()
+        if item:
+            symbols.append(normalize_symbol(item))
+
+    symbols = list(dict.fromkeys(symbols))
+
+    if len(symbols) < 3:
+        raise ValueError("横截面策略至少建议输入 3 只股票。")
+
+    return symbols
 
 
 def save_csv(df: pd.DataFrame) -> str:
@@ -81,35 +113,33 @@ def save_csv(df: pd.DataFrame) -> str:
     return tmp.name
 
 
-def parse_symbol_list(symbol_text: str) -> List[str]:
-    if symbol_text is None or str(symbol_text).strip() == "":
-        return ["000001", "600519", "300750", "600036", "000333"]
+def calculate_max_drawdown(nav: pd.Series) -> float:
+    running_max = nav.cummax()
+    drawdown = nav / running_max - 1
+    return float(drawdown.min())
 
-    text = str(symbol_text)
-    text = text.replace("\n", ",")
-    text = text.replace("，", ",")
 
-    symbols = []
-    for item in text.split(","):
-        item = item.strip()
-        if item:
-            symbols.append(normalize_symbol(item))
-
-    symbols = list(dict.fromkeys(symbols))
-    return symbols
+def safe_float(x, default=np.nan):
+    try:
+        return float(x)
+    except Exception:
+        return default
 
 
 # =========================
 # 2. AKShare 数据读取
 # =========================
 
-@lru_cache(maxsize=128)
+@lru_cache(maxsize=256)
 def fetch_ashare_daily_cached(
     symbol: str,
     start_date: str,
     end_date: str,
     adjust: str
 ) -> pd.DataFrame:
+    """
+    使用 AKShare 读取 A 股日线。
+    """
     import akshare as ak
 
     symbol = normalize_symbol(symbol)
@@ -125,9 +155,7 @@ def fetch_ashare_daily_cached(
     )
 
     if df is None or df.empty:
-        raise ValueError(
-            f"AKShare 没有返回 {symbol} 的行情数据。可能是代码错误、日期区间无数据，或数据源暂时不可用。"
-        )
+        raise ValueError(f"AKShare 未返回 {symbol} 的行情数据。")
 
     rename_map = {
         "日期": "date",
@@ -151,26 +179,18 @@ def fetch_ashare_daily_cached(
 
     if missing_cols:
         raise ValueError(
-            f"行情字段缺失：{missing_cols}。当前字段为：{list(df.columns)}"
+            f"{symbol} 行情字段缺失：{missing_cols}。当前字段为：{list(df.columns)}"
         )
 
     if "symbol" not in df.columns:
         df["symbol"] = symbol
 
-    df["date"] = pd.to_datetime(df["date"])
     df["symbol"] = df["symbol"].astype(str).str.zfill(6)
+    df["date"] = pd.to_datetime(df["date"])
 
     numeric_cols = [
-        "open",
-        "high",
-        "low",
-        "close",
-        "volume",
-        "amount",
-        "amplitude",
-        "pct_chg",
-        "change",
-        "turnover"
+        "open", "high", "low", "close", "volume",
+        "amount", "amplitude", "pct_chg", "change", "turnover"
     ]
 
     for col in numeric_cols:
@@ -180,8 +200,8 @@ def fetch_ashare_daily_cached(
     df = df.sort_values("date").reset_index(drop=True)
     df = df.dropna(subset=["open", "high", "low", "close"])
 
-    if len(df) < 30:
-        raise ValueError(f"{symbol} 返回数据过少，仅 {len(df)} 行。")
+    if len(df) < 80:
+        raise ValueError(f"{symbol} 可用数据过少，仅 {len(df)} 行。")
 
     return df
 
@@ -192,8 +212,6 @@ def fetch_ashare_daily(
     end_date: str,
     adjust_label: str
 ) -> pd.DataFrame:
-    validate_date_range(start_date, end_date)
-
     adjust_map = {
         "前复权": "qfq",
         "后复权": "hfq",
@@ -212,7 +230,599 @@ def fetch_ashare_daily(
     return df
 
 
-def check_akshare_status(symbol: str, start_date: str, end_date: str, adjust_label: str):
+def fetch_stock_pool_data(
+    symbols: List[str],
+    start_date: str,
+    end_date: str,
+    adjust_label: str,
+    progress=None
+) -> Tuple[pd.DataFrame, pd.DataFrame]:
+    """
+    批量读取股票池行情。
+    返回：
+    1. 合并后的行情表
+    2. 读取日志
+    """
+    rows = []
+    logs = []
+
+    total = len(symbols)
+
+    for i, symbol in enumerate(symbols):
+        if progress is not None:
+            progress((i + 1) / total, desc=f"正在读取 {symbol}")
+
+        try:
+            df = fetch_ashare_daily(
+                symbol=symbol,
+                start_date=start_date,
+                end_date=end_date,
+                adjust_label=adjust_label
+            )
+
+            rows.append(df)
+
+            logs.append({
+                "股票代码": symbol,
+                "状态": "成功",
+                "行数": len(df),
+                "开始日期": str(df["date"].min().date()),
+                "结束日期": str(df["date"].max().date()),
+                "错误": ""
+            })
+
+        except Exception as e:
+            logs.append({
+                "股票代码": symbol,
+                "状态": "失败",
+                "行数": 0,
+                "开始日期": "",
+                "结束日期": "",
+                "错误": str(e)
+            })
+
+    if not rows:
+        raise ValueError("股票池没有任何一只股票成功读取。")
+
+    panel = pd.concat(rows, axis=0, ignore_index=True)
+    panel = panel.sort_values(["date", "symbol"]).reset_index(drop=True)
+
+    log_df = pd.DataFrame(logs)
+
+    return panel, log_df
+
+
+# =========================
+# 3. 因子工程
+# =========================
+
+def add_features_one_stock(g: pd.DataFrame) -> pd.DataFrame:
+    g = g.sort_values("date").copy()
+
+    g["daily_return"] = g["close"].pct_change()
+
+    g["ret_5"] = g["close"].pct_change(5)
+    g["ret_20"] = g["close"].pct_change(20)
+    g["ret_60"] = g["close"].pct_change(60)
+
+    g["volatility_20"] = g["daily_return"].rolling(20).std()
+    g["volatility_60"] = g["daily_return"].rolling(60).std()
+
+    ma_20 = g["close"].rolling(20).mean()
+    ma_60 = g["close"].rolling(60).mean()
+
+    g["ma_gap_20"] = g["close"] / ma_20 - 1
+    g["ma_gap_60"] = g["close"] / ma_60 - 1
+
+    volume_ma_20 = g["volume"].rolling(20).mean()
+    g["volume_ratio_20"] = g["volume"] / volume_ma_20 - 1
+
+    if "turnover" in g.columns:
+        g["turnover_20"] = g["turnover"].rolling(20).mean()
+    else:
+        g["turnover_20"] = np.nan
+
+    return g
+
+
+def cross_section_zscore(s: pd.Series) -> pd.Series:
+    """
+    横截面去极值 + 标准化。
+    """
+    s = pd.to_numeric(s, errors="coerce")
+
+    if s.notna().sum() < 3:
+        return pd.Series(0.0, index=s.index)
+
+    lower = s.quantile(0.05)
+    upper = s.quantile(0.95)
+    s = s.clip(lower=lower, upper=upper)
+
+    mean = s.mean()
+    std = s.std(ddof=0)
+
+    if pd.isna(std) or std < 1e-12:
+        return pd.Series(0.0, index=s.index)
+
+    return (s - mean) / std
+
+
+def build_factor_scores(panel: pd.DataFrame) -> pd.DataFrame:
+    """
+    构建横截面因子分数。
+
+    当前是一个可解释的手工因子模型：
+    1. 中期动量：ret_20, ret_60
+    2. 短期反转：-ret_5
+    3. 趋势强度：ma_gap_20, ma_gap_60
+    4. 风险惩罚：-volatility_20
+    5. 成交活跃度：volume_ratio_20, turnover_20
+
+    这一步不是机器学习模型，是 rule-based factor score。
+    """
+    df = panel.groupby("symbol", group_keys=False).apply(add_features_one_stock)
+    df = df.replace([np.inf, -np.inf], np.nan)
+
+    required_features = [
+        "ret_5",
+        "ret_20",
+        "ret_60",
+        "volatility_20",
+        "ma_gap_20",
+        "ma_gap_60",
+        "volume_ratio_20"
+    ]
+
+    df = df.dropna(subset=required_features).copy()
+
+    factor_cols = [
+        "ret_5",
+        "ret_20",
+        "ret_60",
+        "volatility_20",
+        "volatility_60",
+        "ma_gap_20",
+        "ma_gap_60",
+        "volume_ratio_20",
+        "turnover_20"
+    ]
+
+    for col in factor_cols:
+        if col in df.columns:
+            df[f"{col}_z"] = df.groupby("date")[col].transform(cross_section_zscore)
+
+    # 因子权重。这里是研究原型，后续 V5 用机器学习替代。
+    weights = {
+        "ret_20_z": 0.25,
+        "ret_60_z": 0.15,
+        "ret_5_z": -0.10,
+        "ma_gap_20_z": 0.15,
+        "ma_gap_60_z": 0.10,
+        "volatility_20_z": -0.15,
+        "volume_ratio_20_z": 0.10,
+        "turnover_20_z": 0.10
+    }
+
+    df["score"] = 0.0
+
+    for col, weight in weights.items():
+        if col in df.columns:
+            df["score"] += weight * df[col].fillna(0.0)
+
+    df = df.sort_values(["date", "score"], ascending=[True, False]).reset_index(drop=True)
+
+    return df
+
+
+# =========================
+# 4. 组合回测
+# =========================
+
+def build_close_matrix(panel: pd.DataFrame) -> pd.DataFrame:
+    close_matrix = panel.pivot_table(
+        index="date",
+        columns="symbol",
+        values="close",
+        aggfunc="last"
+    )
+
+    close_matrix = close_matrix.sort_index()
+    close_matrix = close_matrix.ffill()
+
+    return close_matrix
+
+
+def run_topk_portfolio_backtest(
+    panel: pd.DataFrame,
+    score_df: pd.DataFrame,
+    top_k: int,
+    rebalance_freq: int,
+    fee_rate: float
+) -> Tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+    """
+    Top-K 横截面组合回测。
+
+    逻辑：
+    1. 每隔 rebalance_freq 个交易日调仓一次；
+    2. 调仓日根据当日因子 score 选择 Top-K；
+    3. 当日收盘后产生目标持仓；
+    4. 下一交易日执行；
+    5. 等权持有；
+    6. 按权重变化扣交易成本。
+    """
+    top_k = int(top_k)
+    rebalance_freq = int(rebalance_freq)
+    fee_rate = float(fee_rate)
+
+    if top_k < 1:
+        raise ValueError("Top-K 至少为 1。")
+
+    if rebalance_freq < 1:
+        raise ValueError("调仓频率至少为 1。")
+
+    close_matrix = build_close_matrix(panel)
+
+    daily_returns = close_matrix.pct_change(fill_method=None).fillna(0.0)
+
+    score_pivot = score_df.pivot_table(
+        index="date",
+        columns="symbol",
+        values="score",
+        aggfunc="last"
+    ).sort_index()
+
+    common_dates = close_matrix.index.intersection(score_pivot.index)
+
+    if len(common_dates) < 30:
+        raise ValueError("可用于横截面回测的日期过少。")
+
+    target_weights = pd.DataFrame(
+        np.nan,
+        index=close_matrix.index,
+        columns=close_matrix.columns
+    )
+
+    holdings_records = []
+
+    rebalance_dates = list(common_dates[::rebalance_freq])
+
+    for dt in rebalance_dates:
+        day_scores = score_pivot.loc[dt].dropna()
+
+        if day_scores.empty:
+            continue
+
+        selected = day_scores.sort_values(ascending=False).head(top_k)
+
+        if selected.empty:
+            continue
+
+        weight = 1.0 / len(selected)
+
+        target_weights.loc[dt, :] = 0.0
+        target_weights.loc[dt, selected.index] = weight
+
+        for rank, (symbol, score) in enumerate(selected.items(), start=1):
+            holdings_records.append({
+                "rebalance_date": dt,
+                "rank": rank,
+                "symbol": symbol,
+                "score": score,
+                "target_weight": weight
+            })
+
+    if not holdings_records:
+        raise ValueError("没有生成任何调仓持仓。请检查股票池、日期区间或 Top-K 参数。")
+
+    target_weights = target_weights.ffill().fillna(0.0)
+
+    # 当日收盘信号，下一交易日执行。
+    positions = target_weights.shift(1).fillna(0.0)
+
+    turnover = positions.diff().abs().sum(axis=1)
+    turnover.iloc[0] = positions.iloc[0].abs().sum()
+
+    strategy_return_before_cost = (positions * daily_returns).sum(axis=1)
+    transaction_cost = turnover * fee_rate
+
+    strategy_return = strategy_return_before_cost - transaction_cost
+
+    benchmark_return = daily_returns.mean(axis=1)
+
+    result = pd.DataFrame({
+        "date": close_matrix.index,
+        "strategy_return_before_cost": strategy_return_before_cost.values,
+        "transaction_cost": transaction_cost.values,
+        "strategy_return": strategy_return.values,
+        "benchmark_return": benchmark_return.values,
+        "turnover": turnover.values,
+        "gross_exposure": positions.abs().sum(axis=1).values
+    })
+
+    result["strategy_nav"] = (1 + result["strategy_return"]).cumprod()
+    result["benchmark_nav"] = (1 + result["benchmark_return"]).cumprod()
+    result["excess_nav"] = result["strategy_nav"] / result["benchmark_nav"]
+    result["drawdown"] = result["strategy_nav"] / result["strategy_nav"].cummax() - 1
+
+    holdings = pd.DataFrame(holdings_records)
+    holdings["rebalance_date"] = pd.to_datetime(holdings["rebalance_date"])
+
+    latest_scores = score_df.sort_values(["date", "score"], ascending=[True, False]).copy()
+
+    return result, holdings, latest_scores
+
+
+def calculate_portfolio_performance(result: pd.DataFrame) -> Dict[str, str]:
+    n = len(result)
+
+    strategy_nav = result["strategy_nav"]
+    benchmark_nav = result["benchmark_nav"]
+
+    strategy_returns = result["strategy_return"]
+    benchmark_returns = result["benchmark_return"]
+
+    total_return = strategy_nav.iloc[-1] - 1
+    benchmark_total_return = benchmark_nav.iloc[-1] - 1
+    excess_return = total_return - benchmark_total_return
+
+    annual_return = strategy_nav.iloc[-1] ** (TRADING_DAYS_PER_YEAR / n) - 1
+    benchmark_annual_return = benchmark_nav.iloc[-1] ** (TRADING_DAYS_PER_YEAR / n) - 1
+
+    annual_volatility = strategy_returns.std() * np.sqrt(TRADING_DAYS_PER_YEAR)
+    benchmark_annual_volatility = benchmark_returns.std() * np.sqrt(TRADING_DAYS_PER_YEAR)
+
+    if annual_volatility > 1e-12:
+        sharpe = annual_return / annual_volatility
+    else:
+        sharpe = np.nan
+
+    max_drawdown = calculate_max_drawdown(strategy_nav)
+
+    win_rate = (strategy_returns > 0).mean()
+    average_turnover = result["turnover"].mean()
+    total_turnover = result["turnover"].sum()
+    average_exposure = result["gross_exposure"].mean()
+
+    return {
+        "策略累计收益": f"{total_return:.2%}",
+        "基准累计收益": f"{benchmark_total_return:.2%}",
+        "超额收益": f"{excess_return:.2%}",
+        "策略年化收益": f"{annual_return:.2%}",
+        "基准年化收益": f"{benchmark_annual_return:.2%}",
+        "策略年化波动率": f"{annual_volatility:.2%}",
+        "基准年化波动率": f"{benchmark_annual_volatility:.2%}",
+        "夏普比率": f"{sharpe:.3f}" if not np.isnan(sharpe) else "NaN",
+        "最大回撤": f"{max_drawdown:.2%}",
+        "日胜率": f"{win_rate:.2%}",
+        "平均日换手": f"{average_turnover:.2%}",
+        "总换手": f"{total_turnover:.2f}",
+        "平均仓位暴露": f"{average_exposure:.2%}"
+    }
+
+
+# =========================
+# 5. 图表
+# =========================
+
+def plot_nav(result: pd.DataFrame):
+    fig, ax = plt.subplots(figsize=(11, 5))
+
+    ax.plot(result["date"], result["strategy_nav"], label="Strategy NAV")
+    ax.plot(result["date"], result["benchmark_nav"], label="Equal Weight Benchmark NAV")
+    ax.plot(result["date"], result["excess_nav"], label="Excess NAV")
+
+    ax.set_title("Top-K Factor Portfolio Backtest")
+    ax.set_xlabel("Date")
+    ax.set_ylabel("Net Asset Value")
+    ax.grid(True)
+    ax.legend()
+
+    fig.tight_layout()
+    return fig
+
+
+def plot_drawdown(result: pd.DataFrame):
+    fig, ax = plt.subplots(figsize=(11, 4))
+
+    ax.plot(result["date"], result["drawdown"], label="Strategy Drawdown")
+
+    ax.set_title("Strategy Drawdown")
+    ax.set_xlabel("Date")
+    ax.set_ylabel("Drawdown")
+    ax.grid(True)
+    ax.legend()
+
+    fig.tight_layout()
+    return fig
+
+
+def prepare_latest_score_table(score_df: pd.DataFrame, n: int = 50) -> pd.DataFrame:
+    latest_date = score_df["date"].max()
+
+    table = score_df[score_df["date"] == latest_date].copy()
+    table = table.sort_values("score", ascending=False).head(n)
+
+    cols = [
+        "date", "symbol", "score",
+        "ret_5", "ret_20", "ret_60",
+        "volatility_20", "ma_gap_20", "ma_gap_60",
+        "volume_ratio_20", "turnover_20"
+    ]
+
+    cols = [c for c in cols if c in table.columns]
+    table = table[cols]
+
+    table["date"] = table["date"].dt.strftime("%Y-%m-%d")
+
+    numeric_cols = [c for c in table.columns if c not in ["date", "symbol"]]
+
+    for col in numeric_cols:
+        table[col] = pd.to_numeric(table[col], errors="coerce").round(4)
+
+    return table
+
+
+def prepare_holdings_table(holdings: pd.DataFrame, n: int = 80) -> pd.DataFrame:
+    table = holdings.copy()
+    table = table.sort_values(["rebalance_date", "rank"], ascending=[False, True]).head(n)
+
+    table["rebalance_date"] = table["rebalance_date"].dt.strftime("%Y-%m-%d")
+
+    numeric_cols = ["score", "target_weight"]
+
+    for col in numeric_cols:
+        if col in table.columns:
+            table[col] = pd.to_numeric(table[col], errors="coerce").round(4)
+
+    return table
+
+
+def prepare_daily_result_table(result: pd.DataFrame, n: int = 60) -> pd.DataFrame:
+    table = result.tail(n).copy()
+    table["date"] = pd.to_datetime(table["date"]).dt.strftime("%Y-%m-%d")
+
+    numeric_cols = [
+        "strategy_return_before_cost",
+        "transaction_cost",
+        "strategy_return",
+        "benchmark_return",
+        "turnover",
+        "gross_exposure",
+        "strategy_nav",
+        "benchmark_nav",
+        "excess_nav",
+        "drawdown"
+    ]
+
+    for col in numeric_cols:
+        table[col] = pd.to_numeric(table[col], errors="coerce").round(5)
+
+    return table
+
+
+# =========================
+# 6. Gradio 执行函数
+# =========================
+
+def run_cross_section_factor_backtest(
+    symbol_text: str,
+    start_date: str,
+    end_date: str,
+    adjust_label: str,
+    top_k: int,
+    rebalance_freq: int,
+    fee_rate: float,
+    progress=gr.Progress(track_tqdm=False)
+):
+    try:
+        validate_date_range(start_date, end_date)
+
+        symbols = parse_symbol_list(symbol_text)
+
+        if int(top_k) > len(symbols):
+            raise ValueError(f"Top-K 不能大于股票池数量。当前股票池数量为 {len(symbols)}。")
+
+        panel, data_log = fetch_stock_pool_data(
+            symbols=symbols,
+            start_date=start_date,
+            end_date=end_date,
+            adjust_label=adjust_label,
+            progress=progress
+        )
+
+        if panel["symbol"].nunique() < 3:
+            raise ValueError("成功读取的股票少于 3 只，横截面结果不稳定。")
+
+        progress(0.75, desc="正在构造因子")
+        score_df = build_factor_scores(panel)
+
+        progress(0.85, desc="正在回测 Top-K 组合")
+        result, holdings, latest_scores = run_topk_portfolio_backtest(
+            panel=panel,
+            score_df=score_df,
+            top_k=int(top_k),
+            rebalance_freq=int(rebalance_freq),
+            fee_rate=float(fee_rate)
+        )
+
+        performance = calculate_portfolio_performance(result)
+
+        summary = {
+            "版本": "V4 横截面因子选股原型",
+            "数据来源": "AKShare",
+            "开始日期": str(pd.to_datetime(result["date"]).min().date()),
+            "结束日期": str(pd.to_datetime(result["date"]).max().date()),
+            "输入股票数量": int(len(symbols)),
+            "成功读取股票数量": int(panel["symbol"].nunique()),
+            "交易日数量": int(len(result)),
+            "复权方式": adjust_label,
+            "Top-K": int(top_k),
+            "调仓频率": f"每 {int(rebalance_freq)} 个交易日",
+            "单边交易费率": f"{float(fee_rate):.3%}",
+            **performance,
+            "说明": "该结果为研究原型输出，不构成投资建议。"
+        }
+
+        latest_score_table = prepare_latest_score_table(latest_scores, n=50)
+        holdings_table = prepare_holdings_table(holdings, n=100)
+        daily_table = prepare_daily_result_table(result, n=80)
+
+        nav_fig = plot_nav(result)
+        drawdown_fig = plot_drawdown(result)
+
+        result_csv = save_csv(result)
+        holdings_csv = save_csv(holdings)
+        score_csv = save_csv(latest_scores)
+        data_log_csv = save_csv(data_log)
+
+        progress(1.0, desc="完成")
+
+        return (
+            summary,
+            data_log,
+            latest_score_table,
+            holdings_table,
+            daily_table,
+            nav_fig,
+            drawdown_fig,
+            result_csv,
+            holdings_csv,
+            score_csv,
+            data_log_csv
+        )
+
+    except Exception as e:
+        print(traceback.format_exc())
+
+        error_summary = {
+            "状态": "失败",
+            "错误": str(e),
+            "排查建议": "检查股票代码、日期区间、AKShare 数据源、Top-K 和调仓频率参数。"
+        }
+
+        empty_df = pd.DataFrame()
+
+        return (
+            error_summary,
+            empty_df,
+            empty_df,
+            empty_df,
+            empty_df,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None
+        )
+
+
+def check_single_stock_data(
+    symbol: str,
+    start_date: str,
+    end_date: str,
+    adjust_label: str
+):
     try:
         df = fetch_ashare_daily(
             symbol=symbol,
@@ -230,773 +840,92 @@ def check_akshare_status(symbol: str, start_date: str, end_date: str, adjust_lab
             "字段": list(df.columns)
         }
 
-        display_df = df.tail(10).copy()
-        display_df["date"] = display_df["date"].dt.strftime("%Y-%m-%d")
+        table = df.tail(20).copy()
+        table["date"] = table["date"].dt.strftime("%Y-%m-%d")
 
-        return summary, display_df
+        numeric_cols = [c for c in table.columns if c not in ["date", "symbol"]]
+
+        for col in numeric_cols:
+            table[col] = pd.to_numeric(table[col], errors="coerce").round(4)
+
+        return summary, table
 
     except Exception as e:
         return {
             "状态": "失败",
-            "错误": str(e),
-            "建议": "检查代码、日期区间、网络，或稍后重试。"
+            "错误": str(e)
         }, pd.DataFrame()
 
 
 # =========================
-# 3. 策略逻辑
+# 7. Gradio 页面
 # =========================
 
-def calculate_strategy(
-    df: pd.DataFrame,
-    strategy_type: str,
-    short_window: int,
-    long_window: int,
-    threshold: float,
-    fee_rate: float
-) -> pd.DataFrame:
-    df = df.copy()
+DEFAULT_SYMBOLS = """000001,000333,000858,002415,300750,
+600036,600276,600519,601318,601888"""
 
-    short_window = int(short_window)
-    long_window = int(long_window)
 
-    if short_window >= long_window:
-        raise ValueError("短均线窗口必须小于长均线窗口。")
-
-    if len(df) <= long_window + 5:
-        raise ValueError(
-            f"数据长度不足。当前只有 {len(df)} 行，长均线窗口为 {long_window}。"
-        )
-
-    df["daily_return"] = df["close"].pct_change().fillna(0)
-
-    df["short_ma"] = df["close"].rolling(short_window).mean()
-    df["long_ma"] = df["close"].rolling(long_window).mean()
-
-    if strategy_type == "单均线突破":
-        df["signal"] = np.where(
-            df["close"] > df["long_ma"] * (1 + threshold),
-            1,
-            0
-        )
-    elif strategy_type == "双均线趋势":
-        df["signal"] = np.where(
-            df["short_ma"] > df["long_ma"] * (1 + threshold),
-            1,
-            0
-        )
-    else:
-        raise ValueError(f"未知策略类型：{strategy_type}")
-
-    df["signal"] = df["signal"].fillna(0)
-
-    # 避免未来函数：当天信号，下一交易日执行。
-    df["position"] = df["signal"].shift(1).fillna(0)
-
-    df["trade"] = df["position"].diff().abs().fillna(df["position"].abs())
-    df["fee"] = df["trade"] * fee_rate
-
-    df["strategy_return_before_fee"] = df["position"] * df["daily_return"]
-    df["strategy_return"] = df["strategy_return_before_fee"] - df["fee"]
-
-    df["benchmark_nav"] = (1 + df["daily_return"]).cumprod()
-    df["strategy_nav"] = (1 + df["strategy_return"]).cumprod()
-
-    df["drawdown"] = df["strategy_nav"] / df["strategy_nav"].cummax() - 1
-
-    df["buy_marker"] = np.where(df["trade"] > 0, df["position"], np.nan)
-    df["sell_marker"] = np.where((df["trade"] > 0) & (df["position"] == 0), df["close"], np.nan)
-
-    return df
-
-
-def calculate_trade_statistics(df: pd.DataFrame) -> Dict[str, str]:
-    trade_count = int((df["trade"] > 0).sum())
-    buy_count = int(((df["trade"] > 0) & (df["position"] == 1)).sum())
-    sell_count = int(((df["trade"] > 0) & (df["position"] == 0)).sum())
-
-    last_signal = int(df["signal"].iloc[-1])
-    last_position = int(df["position"].iloc[-1])
-
-    if last_signal == 1:
-        last_signal_text = "看多"
-    else:
-        last_signal_text = "空仓"
-
-    if last_position == 1:
-        last_position_text = "持仓"
-    else:
-        last_position_text = "空仓"
-
-    return {
-        "交易次数": str(trade_count),
-        "买入次数": str(buy_count),
-        "卖出次数": str(sell_count),
-        "最后信号": last_signal_text,
-        "最后仓位": last_position_text
-    }
-
-
-def calculate_performance(df: pd.DataFrame) -> Dict[str, str]:
-    n = len(df)
-
-    strategy_returns = df["strategy_return"].dropna()
-    benchmark_returns = df["daily_return"].dropna()
-
-    strategy_nav = df["strategy_nav"]
-    benchmark_nav = df["benchmark_nav"]
-
-    strategy_total_return = strategy_nav.iloc[-1] - 1
-    benchmark_total_return = benchmark_nav.iloc[-1] - 1
-    excess_return = strategy_total_return - benchmark_total_return
-
-    strategy_annual_return = strategy_nav.iloc[-1] ** (TRADING_DAYS_PER_YEAR / n) - 1
-    benchmark_annual_return = benchmark_nav.iloc[-1] ** (TRADING_DAYS_PER_YEAR / n) - 1
-
-    strategy_annual_volatility = strategy_returns.std() * np.sqrt(TRADING_DAYS_PER_YEAR)
-    benchmark_annual_volatility = benchmark_returns.std() * np.sqrt(TRADING_DAYS_PER_YEAR)
-
-    if strategy_annual_volatility > 1e-12:
-        sharpe = strategy_annual_return / strategy_annual_volatility
-    else:
-        sharpe = np.nan
-
-    max_drawdown = calculate_max_drawdown(strategy_nav)
-
-    daily_win_rate = (strategy_returns > 0).mean()
-    average_position = df["position"].mean()
-    total_turnover = df["trade"].sum()
-
-    performance = {
-        "策略累计收益": f"{strategy_total_return:.2%}",
-        "基准累计收益": f"{benchmark_total_return:.2%}",
-        "超额收益": f"{excess_return:.2%}",
-        "策略年化收益": f"{strategy_annual_return:.2%}",
-        "基准年化收益": f"{benchmark_annual_return:.2%}",
-        "策略年化波动率": f"{strategy_annual_volatility:.2%}",
-        "基准年化波动率": f"{benchmark_annual_volatility:.2%}",
-        "夏普比率": f"{sharpe:.3f}" if not np.isnan(sharpe) else "NaN",
-        "最大回撤": f"{max_drawdown:.2%}",
-        "日胜率": f"{daily_win_rate:.2%}",
-        "平均仓位": f"{average_position:.2%}",
-        "总换手": f"{total_turnover:.2f}"
-    }
-
-    performance.update(calculate_trade_statistics(df))
-
-    return performance
-
-
-# =========================
-# 4. 图表和表格
-# =========================
-
-def plot_backtest(df: pd.DataFrame, symbol: str, strategy_type: str):
-    fig, ax = plt.subplots(figsize=(11, 5))
-
-    ax.plot(
-        df["date"],
-        df["benchmark_nav"],
-        label="Benchmark NAV"
-    )
-
-    ax.plot(
-        df["date"],
-        df["strategy_nav"],
-        label="Strategy NAV"
-    )
-
-    buy_points = df[(df["trade"] > 0) & (df["position"] == 1)]
-    sell_points = df[(df["trade"] > 0) & (df["position"] == 0)]
-
-    if not buy_points.empty:
-        ax.scatter(
-            buy_points["date"],
-            buy_points["strategy_nav"],
-            marker="^",
-            label="Buy"
-        )
-
-    if not sell_points.empty:
-        ax.scatter(
-            sell_points["date"],
-            sell_points["strategy_nav"],
-            marker="v",
-            label="Sell"
-        )
-
-    ax.set_title(f"{symbol} - {strategy_type}")
-    ax.set_xlabel("Date")
-    ax.set_ylabel("Net Asset Value")
-    ax.grid(True)
-    ax.legend()
-
-    return fig
-
-
-def plot_price_signal(df: pd.DataFrame, symbol: str, strategy_type: str):
-    fig, ax = plt.subplots(figsize=(11, 5))
-
-    ax.plot(df["date"], df["close"], label="Close")
-    ax.plot(df["date"], df["short_ma"], label="Short MA")
-    ax.plot(df["date"], df["long_ma"], label="Long MA")
-
-    buy_points = df[(df["trade"] > 0) & (df["position"] == 1)]
-    sell_points = df[(df["trade"] > 0) & (df["position"] == 0)]
-
-    if not buy_points.empty:
-        ax.scatter(
-            buy_points["date"],
-            buy_points["close"],
-            marker="^",
-            label="Buy"
-        )
-
-    if not sell_points.empty:
-        ax.scatter(
-            sell_points["date"],
-            sell_points["close"],
-            marker="v",
-            label="Sell"
-        )
-
-    ax.set_title(f"{symbol} Price and Signals - {strategy_type}")
-    ax.set_xlabel("Date")
-    ax.set_ylabel("Price")
-    ax.grid(True)
-    ax.legend()
-
-    return fig
-
-
-def prepare_display_table(df: pd.DataFrame, n: int = 40) -> pd.DataFrame:
-    display_df = df.tail(n).copy()
-
-    display_df["date"] = display_df["date"].dt.strftime("%Y-%m-%d")
-
-    cols = [
-        "date",
-        "symbol",
-        "open",
-        "high",
-        "low",
-        "close",
-        "volume",
-        "short_ma",
-        "long_ma",
-        "signal",
-        "position",
-        "daily_return",
-        "strategy_return",
-        "benchmark_nav",
-        "strategy_nav",
-        "drawdown",
-        "trade",
-        "fee"
-    ]
-
-    existing_cols = [col for col in cols if col in display_df.columns]
-    display_df = display_df[existing_cols]
-
-    numeric_cols = [
-        "open",
-        "high",
-        "low",
-        "close",
-        "volume",
-        "short_ma",
-        "long_ma",
-        "daily_return",
-        "strategy_return",
-        "benchmark_nav",
-        "strategy_nav",
-        "drawdown",
-        "trade",
-        "fee"
-    ]
-
-    for col in numeric_cols:
-        if col in display_df.columns:
-            display_df[col] = display_df[col].round(4)
-
-    return display_df
-
-
-# =========================
-# 5. 单股真实回测
-# =========================
-
-def run_real_stock_backtest(
-    symbol: str,
-    start_date: str,
-    end_date: str,
-    adjust_label: str,
-    strategy_type: str,
-    short_window: int,
-    long_window: int,
-    threshold: float,
-    fee_rate: float
-):
-    try:
-        symbol = normalize_symbol(symbol)
-
-        raw_df = fetch_ashare_daily(
-            symbol=symbol,
-            start_date=start_date,
-            end_date=end_date,
-            adjust_label=adjust_label
-        )
-
-        result_df = calculate_strategy(
-            df=raw_df,
-            strategy_type=strategy_type,
-            short_window=int(short_window),
-            long_window=int(long_window),
-            threshold=float(threshold),
-            fee_rate=float(fee_rate)
-        )
-
-        performance = calculate_performance(result_df)
-
-        summary = {
-            "股票代码": symbol,
-            "数据来源": "AKShare",
-            "开始日期": str(result_df["date"].min().date()),
-            "结束日期": str(result_df["date"].max().date()),
-            "交易日数量": int(len(result_df)),
-            "复权方式": adjust_label,
-            "策略类型": strategy_type,
-            "短均线窗口": int(short_window),
-            "长均线窗口": int(long_window),
-            "信号阈值": f"{threshold:.2%}",
-            "单边交易费率": f"{fee_rate:.3%}",
-            **performance,
-            "说明": "结果仅用于技术研究，不构成投资建议。"
-        }
-
-        table = prepare_display_table(result_df, n=40)
-        nav_fig = plot_backtest(result_df, symbol, strategy_type)
-        signal_fig = plot_price_signal(result_df, symbol, strategy_type)
-        csv_path = save_csv(result_df)
-
-        return summary, table, nav_fig, signal_fig, csv_path
-
-    except Exception as e:
-        print(traceback.format_exc())
-        error_summary = {
-            "错误": str(e),
-            "排查建议": "检查股票代码、日期区间、网络连接、AKShare 数据源，或稍后重试。"
-        }
-        return error_summary, pd.DataFrame(), None, None, None
-
-
-# =========================
-# 6. 股票池扫描
-# =========================
-
-def scan_stock_pool(
-    symbol_text: str,
-    start_date: str,
-    end_date: str,
-    adjust_label: str,
-    strategy_type: str,
-    short_window: int,
-    long_window: int,
-    threshold: float,
-    fee_rate: float,
-    top_n: int,
-    progress=gr.Progress(track_tqdm=False)
-):
-    rows = []
-
-    try:
-        symbols = parse_symbol_list(symbol_text)
-        validate_date_range(start_date, end_date)
-
-        if int(short_window) >= int(long_window):
-            raise ValueError("短均线窗口必须小于长均线窗口。")
-
-        total = len(symbols)
-
-        for i, symbol in enumerate(symbols):
-            progress((i + 1) / total, desc=f"正在处理 {symbol}")
-
-            try:
-                raw_df = fetch_ashare_daily(
-                    symbol=symbol,
-                    start_date=start_date,
-                    end_date=end_date,
-                    adjust_label=adjust_label
-                )
-
-                result_df = calculate_strategy(
-                    df=raw_df,
-                    strategy_type=strategy_type,
-                    short_window=int(short_window),
-                    long_window=int(long_window),
-                    threshold=float(threshold),
-                    fee_rate=float(fee_rate)
-                )
-
-                strategy_returns = result_df["strategy_return"].dropna()
-                strategy_nav = result_df["strategy_nav"]
-                benchmark_nav = result_df["benchmark_nav"]
-
-                total_return = strategy_nav.iloc[-1] - 1
-                benchmark_return = benchmark_nav.iloc[-1] - 1
-                excess_return = total_return - benchmark_return
-
-                annual_return = strategy_nav.iloc[-1] ** (TRADING_DAYS_PER_YEAR / len(result_df)) - 1
-                annual_volatility = strategy_returns.std() * np.sqrt(TRADING_DAYS_PER_YEAR)
-
-                if annual_volatility > 1e-12:
-                    sharpe = annual_return / annual_volatility
-                else:
-                    sharpe = np.nan
-
-                max_dd = calculate_max_drawdown(strategy_nav)
-
-                rows.append({
-                    "股票代码": symbol,
-                    "状态": "成功",
-                    "交易日数量": len(result_df),
-                    "策略累计收益%": total_return * 100,
-                    "基准累计收益%": benchmark_return * 100,
-                    "超额收益%": excess_return * 100,
-                    "策略年化收益%": annual_return * 100,
-                    "策略年化波动率%": annual_volatility * 100,
-                    "夏普比率": sharpe,
-                    "最大回撤%": max_dd * 100,
-                    "平均仓位%": result_df["position"].mean() * 100,
-                    "总换手": result_df["trade"].sum(),
-                    "最后信号": "看多" if int(result_df["signal"].iloc[-1]) == 1 else "空仓",
-                    "最后仓位": "持仓" if int(result_df["position"].iloc[-1]) == 1 else "空仓",
-                    "错误": ""
-                })
-
-            except Exception as inner_e:
-                rows.append({
-                    "股票代码": symbol,
-                    "状态": "失败",
-                    "错误": str(inner_e)
-                })
-
-        output = pd.DataFrame(rows)
-
-        if "夏普比率" in output.columns:
-            output = output.sort_values(
-                by=["夏普比率", "策略累计收益%"],
-                ascending=False,
-                na_position="last"
-            )
-
-        output = output.head(int(top_n))
-
-        numeric_cols = [
-            "策略累计收益%",
-            "基准累计收益%",
-            "超额收益%",
-            "策略年化收益%",
-            "策略年化波动率%",
-            "夏普比率",
-            "最大回撤%",
-            "平均仓位%",
-            "总换手"
-        ]
-
-        for col in numeric_cols:
-            if col in output.columns:
-                output[col] = pd.to_numeric(output[col], errors="coerce").round(3)
-
-        csv_path = save_csv(output)
-
-        return output, csv_path
-
-    except Exception as e:
-        output = pd.DataFrame([
-            {
-                "状态": "失败",
-                "错误": str(e),
-                "排查建议": "检查股票池、日期、参数设置。"
-            }
-        ])
-        return output, None
-
-
-# =========================
-# 7. 模拟数据回测
-# =========================
-
-def generate_mock_price_data(
-    symbol: str,
-    n_days: int,
-    start_price: float,
-    annual_drift: float,
-    annual_volatility: float,
-    seed: int
-) -> pd.DataFrame:
-    rng = np.random.default_rng(seed)
-
-    dates = pd.date_range(
-        start="2023-01-01",
-        periods=int(n_days),
-        freq="B"
-    )
-
-    daily_drift = annual_drift / TRADING_DAYS_PER_YEAR
-    daily_volatility = annual_volatility / np.sqrt(TRADING_DAYS_PER_YEAR)
-
-    daily_returns = rng.normal(
-        loc=daily_drift,
-        scale=daily_volatility,
-        size=int(n_days)
-    )
-
-    close = float(start_price) * np.cumprod(1 + daily_returns)
-
-    df = pd.DataFrame({
-        "date": dates,
-        "symbol": normalize_symbol(symbol),
-        "open": close,
-        "high": close,
-        "low": close,
-        "close": close,
-        "volume": np.nan
-    })
-
-    return df
-
-
-def run_mock_backtest(
-    symbol: str,
-    n_days: int,
-    start_price: float,
-    annual_drift: float,
-    annual_volatility: float,
-    strategy_type: str,
-    short_window: int,
-    long_window: int,
-    threshold: float,
-    fee_rate: float,
-    seed: int
-):
-    try:
-        symbol = normalize_symbol(symbol)
-
-        raw_df = generate_mock_price_data(
-            symbol=symbol,
-            n_days=int(n_days),
-            start_price=float(start_price),
-            annual_drift=float(annual_drift),
-            annual_volatility=float(annual_volatility),
-            seed=int(seed)
-        )
-
-        result_df = calculate_strategy(
-            df=raw_df,
-            strategy_type=strategy_type,
-            short_window=int(short_window),
-            long_window=int(long_window),
-            threshold=float(threshold),
-            fee_rate=float(fee_rate)
-        )
-
-        performance = calculate_performance(result_df)
-
-        summary = {
-            "股票代码": symbol,
-            "数据来源": "模拟数据",
-            "交易日数量": int(len(result_df)),
-            "策略类型": strategy_type,
-            "短均线窗口": int(short_window),
-            "长均线窗口": int(long_window),
-            "信号阈值": f"{threshold:.2%}",
-            "单边交易费率": f"{fee_rate:.3%}",
-            **performance,
-            "说明": "模拟结果只用于测试程序结构。"
-        }
-
-        table = prepare_display_table(result_df, n=40)
-        nav_fig = plot_backtest(result_df, symbol, strategy_type)
-        signal_fig = plot_price_signal(result_df, symbol, strategy_type)
-        csv_path = save_csv(result_df)
-
-        return summary, table, nav_fig, signal_fig, csv_path
-
-    except Exception as e:
-        print(traceback.format_exc())
-        return {"错误": str(e)}, pd.DataFrame(), None, None, None
-
-
-# =========================
-# 8. Gradio 页面
-# =========================
-
-with gr.Blocks(title="A股策略模型 Demo") as demo:
-    gr.Markdown("# A股策略模型 Demo")
+with gr.Blocks(title="A股横截面因子选股 Demo") as demo:
+    gr.Markdown("# A股横截面因子选股 Demo")
     gr.Markdown(
         """
-        当前版本为 V3.1：真实 A 股行情回测、股票池扫描、信号图、结果下载和数据源状态检查。  
-        页面输出仅用于策略研究与工程演示，不构成投资建议。
+        当前版本为 V4：从单股择时升级为多股票横截面因子选股。  
+        系统读取一组 A 股日线数据，构造因子分数，每隔若干交易日选择 Top-K 股票等权持有。  
+        输出仅用于量化研究与工程演示，不构成投资建议。
         """
     )
 
-    with gr.Tab("真实 A 股单股回测"):
-        with gr.Row():
-            real_symbol = gr.Textbox(
-                label="股票代码",
-                value="600519",
-                placeholder="例如：000001、600519、300750"
-            )
-
-            real_start_date = gr.Textbox(
-                label="开始日期",
-                value="20230101",
-                placeholder="例如：20230101"
-            )
-
-            real_end_date = gr.Textbox(
-                label="结束日期",
-                value="20251231",
-                placeholder="例如：20251231"
-            )
-
-            real_adjust = gr.Dropdown(
-                label="复权方式",
-                choices=["前复权", "后复权", "不复权"],
-                value="前复权"
-            )
-
-        with gr.Row():
-            real_strategy_type = gr.Dropdown(
-                label="策略类型",
-                choices=["单均线突破", "双均线趋势"],
-                value="双均线趋势"
-            )
-
-            real_short_window = gr.Slider(
-                label="短均线窗口",
-                minimum=3,
-                maximum=60,
-                step=1,
-                value=10
-            )
-
-            real_long_window = gr.Slider(
-                label="长均线窗口",
-                minimum=10,
-                maximum=180,
-                step=1,
-                value=60
-            )
-
-        with gr.Row():
-            real_threshold = gr.Slider(
-                label="信号阈值",
-                minimum=0.0,
-                maximum=0.10,
-                step=0.005,
-                value=0.01
-            )
-
-            real_fee_rate = gr.Slider(
-                label="单边交易费率",
-                minimum=0.0,
-                maximum=0.01,
-                step=0.0005,
-                value=0.001
-            )
-
-        real_run_button = gr.Button("运行真实行情回测")
-
-        real_summary = gr.JSON(label="回测摘要")
-        real_table = gr.Dataframe(label="最近 40 个交易日")
-        real_nav_plot = gr.Plot(label="净值曲线")
-        real_signal_plot = gr.Plot(label="价格与信号")
-        real_file = gr.File(label="下载完整回测结果 CSV")
-
-        real_run_button.click(
-            fn=run_real_stock_backtest,
-            inputs=[
-                real_symbol,
-                real_start_date,
-                real_end_date,
-                real_adjust,
-                real_strategy_type,
-                real_short_window,
-                real_long_window,
-                real_threshold,
-                real_fee_rate
-            ],
-            outputs=[
-                real_summary,
-                real_table,
-                real_nav_plot,
-                real_signal_plot,
-                real_file
-            ]
+    with gr.Tab("V4 横截面 Top-K 组合回测"):
+        gr.Markdown(
+            """
+            输入股票池、日期区间和组合参数。  
+            当前因子模型为手工打分模型：动量、短期反转、波动率、均线偏离、成交量活跃度。  
+            下一版 V5 可以把这里替换成 LightGBM / PyTorch 机器学习模型。
+            """
         )
 
-    with gr.Tab("股票池快速扫描"):
-        gr.Markdown("输入多个股票代码，系统会逐只回测并按夏普比率和收益排序。免费 Space 建议一次不超过 10 只。")
-
-        pool_symbols = gr.Textbox(
+        symbol_text = gr.Textbox(
             label="股票池代码",
-            value="000001,600519,300750,600036,000333",
-            lines=4,
+            value=DEFAULT_SYMBOLS,
+            lines=5,
             placeholder="用逗号或换行分隔，例如：000001,600519,300750"
         )
 
         with gr.Row():
-            pool_start_date = gr.Textbox(
+            start_date = gr.Textbox(
                 label="开始日期",
                 value="20230101"
             )
 
-            pool_end_date = gr.Textbox(
+            end_date = gr.Textbox(
                 label="结束日期",
                 value="20251231"
             )
 
-            pool_adjust = gr.Dropdown(
+            adjust_label = gr.Dropdown(
                 label="复权方式",
                 choices=["前复权", "后复权", "不复权"],
                 value="前复权"
             )
 
         with gr.Row():
-            pool_strategy_type = gr.Dropdown(
-                label="策略类型",
-                choices=["单均线突破", "双均线趋势"],
-                value="双均线趋势"
-            )
-
-            pool_short_window = gr.Slider(
-                label="短均线窗口",
-                minimum=3,
-                maximum=60,
+            top_k = gr.Slider(
+                label="Top-K 持仓数量",
+                minimum=1,
+                maximum=10,
                 step=1,
-                value=10
+                value=3
             )
 
-            pool_long_window = gr.Slider(
-                label="长均线窗口",
-                minimum=10,
-                maximum=180,
+            rebalance_freq = gr.Slider(
+                label="调仓频率：每 N 个交易日",
+                minimum=1,
+                maximum=30,
                 step=1,
-                value=60
+                value=5
             )
 
-        with gr.Row():
-            pool_threshold = gr.Slider(
-                label="信号阈值",
-                minimum=0.0,
-                maximum=0.10,
-                step=0.005,
-                value=0.01
-            )
-
-            pool_fee_rate = gr.Slider(
+            fee_rate = gr.Slider(
                 label="单边交易费率",
                 minimum=0.0,
                 maximum=0.01,
@@ -1004,40 +933,52 @@ with gr.Blocks(title="A股策略模型 Demo") as demo:
                 value=0.001
             )
 
-            pool_top_n = gr.Slider(
-                label="展示前 N 只",
-                minimum=1,
-                maximum=20,
-                step=1,
-                value=10
-            )
+        run_button = gr.Button("运行横截面组合回测")
 
-        pool_run_button = gr.Button("开始扫描股票池")
+        summary_output = gr.JSON(label="组合回测摘要")
+        data_log_output = gr.Dataframe(label="数据读取日志")
+        latest_score_output = gr.Dataframe(label="最近一个交易日因子分数")
+        holdings_output = gr.Dataframe(label="最近调仓持仓记录")
+        daily_result_output = gr.Dataframe(label="最近每日组合结果")
 
-        pool_output = gr.Dataframe(label="股票池扫描结果")
-        pool_file = gr.File(label="下载股票池扫描结果 CSV")
+        nav_plot_output = gr.Plot(label="净值曲线")
+        drawdown_plot_output = gr.Plot(label="回撤曲线")
 
-        pool_run_button.click(
-            fn=scan_stock_pool,
+        with gr.Row():
+            result_file_output = gr.File(label="下载每日组合结果 CSV")
+            holdings_file_output = gr.File(label="下载调仓持仓记录 CSV")
+
+        with gr.Row():
+            score_file_output = gr.File(label="下载完整因子分数 CSV")
+            data_log_file_output = gr.File(label="下载数据读取日志 CSV")
+
+        run_button.click(
+            fn=run_cross_section_factor_backtest,
             inputs=[
-                pool_symbols,
-                pool_start_date,
-                pool_end_date,
-                pool_adjust,
-                pool_strategy_type,
-                pool_short_window,
-                pool_long_window,
-                pool_threshold,
-                pool_fee_rate,
-                pool_top_n
+                symbol_text,
+                start_date,
+                end_date,
+                adjust_label,
+                top_k,
+                rebalance_freq,
+                fee_rate
             ],
             outputs=[
-                pool_output,
-                pool_file
+                summary_output,
+                data_log_output,
+                latest_score_output,
+                holdings_output,
+                daily_result_output,
+                nav_plot_output,
+                drawdown_plot_output,
+                result_file_output,
+                holdings_file_output,
+                score_file_output,
+                data_log_file_output
             ]
         )
 
-    with gr.Tab("数据源状态检查"):
+    with gr.Tab("单股数据源检查"):
         gr.Markdown("用于检查 AKShare 在当前 Space 环境下是否能正常返回 A 股日线数据。")
 
         with gr.Row():
@@ -1062,13 +1003,13 @@ with gr.Blocks(title="A股策略模型 Demo") as demo:
                 value="前复权"
             )
 
-        check_button = gr.Button("检查数据源")
+        check_button = gr.Button("检查数据")
 
         check_summary = gr.JSON(label="检查结果")
-        check_table = gr.Dataframe(label="最近 10 行数据")
+        check_table = gr.Dataframe(label="最近 20 行数据")
 
         check_button.click(
-            fn=check_akshare_status,
+            fn=check_single_stock_data,
             inputs=[
                 check_symbol,
                 check_start_date,
@@ -1081,168 +1022,63 @@ with gr.Blocks(title="A股策略模型 Demo") as demo:
             ]
         )
 
-    with gr.Tab("模拟数据测试"):
-        with gr.Row():
-            mock_symbol = gr.Textbox(
-                label="股票代码",
-                value="000001"
-            )
-
-            mock_n_days = gr.Slider(
-                label="模拟交易日数量",
-                minimum=120,
-                maximum=1000,
-                step=20,
-                value=500
-            )
-
-            mock_start_price = gr.Slider(
-                label="初始价格",
-                minimum=10,
-                maximum=500,
-                step=1,
-                value=100
-            )
-
-        with gr.Row():
-            mock_annual_drift = gr.Slider(
-                label="年化漂移",
-                minimum=-0.30,
-                maximum=0.50,
-                step=0.01,
-                value=0.08
-            )
-
-            mock_annual_volatility = gr.Slider(
-                label="年化波动率",
-                minimum=0.05,
-                maximum=0.80,
-                step=0.01,
-                value=0.25
-            )
-
-        with gr.Row():
-            mock_strategy_type = gr.Dropdown(
-                label="策略类型",
-                choices=["单均线突破", "双均线趋势"],
-                value="双均线趋势"
-            )
-
-            mock_short_window = gr.Slider(
-                label="短均线窗口",
-                minimum=3,
-                maximum=60,
-                step=1,
-                value=10
-            )
-
-            mock_long_window = gr.Slider(
-                label="长均线窗口",
-                minimum=10,
-                maximum=180,
-                step=1,
-                value=60
-            )
-
-        with gr.Row():
-            mock_threshold = gr.Slider(
-                label="信号阈值",
-                minimum=0.0,
-                maximum=0.10,
-                step=0.005,
-                value=0.01
-            )
-
-            mock_fee_rate = gr.Slider(
-                label="单边交易费率",
-                minimum=0.0,
-                maximum=0.01,
-                step=0.0005,
-                value=0.001
-            )
-
-            mock_seed = gr.Slider(
-                label="随机种子",
-                minimum=1,
-                maximum=9999,
-                step=1,
-                value=42
-            )
-
-        mock_run_button = gr.Button("运行模拟回测")
-
-        mock_summary = gr.JSON(label="回测摘要")
-        mock_table = gr.Dataframe(label="最近 40 个交易日")
-        mock_nav_plot = gr.Plot(label="净值曲线")
-        mock_signal_plot = gr.Plot(label="价格与信号")
-        mock_file = gr.File(label="下载完整回测结果 CSV")
-
-        mock_run_button.click(
-            fn=run_mock_backtest,
-            inputs=[
-                mock_symbol,
-                mock_n_days,
-                mock_start_price,
-                mock_annual_drift,
-                mock_annual_volatility,
-                mock_strategy_type,
-                mock_short_window,
-                mock_long_window,
-                mock_threshold,
-                mock_fee_rate,
-                mock_seed
-            ],
-            outputs=[
-                mock_summary,
-                mock_table,
-                mock_nav_plot,
-                mock_signal_plot,
-                mock_file
-            ]
-        )
-
     with gr.Tab("项目说明"):
         gr.Markdown(
             """
-            ## 当前版本：V3.1
+            ## 当前版本：V4
 
-            已完成：
+            当前版本完成了从“单股择时”到“横截面选股”的升级。
 
-            1. 真实 A 股单股回测；
-            2. 股票池快速扫描；
-            3. AKShare 数据源状态检查；
-            4. 均线策略信号；
-            5. 交易成本；
-            6. 净值曲线；
-            7. 价格与买卖信号图；
-            8. CSV 结果下载。
+            已实现：
 
-            ## 当前限制
+            1. 多股票行情读取；
+            2. 横截面因子构造；
+            3. 因子横截面标准化；
+            4. Top-K 股票组合；
+            5. 固定频率调仓；
+            6. 交易成本；
+            7. 等权基准对比；
+            8. 净值、回撤、持仓、因子分数和 CSV 下载。
 
-            当前仍然是研究原型，不是实盘系统。
+            ## 当前因子
+
+            当前使用的是手工因子打分模型：
+
+            1. `ret_20`：20 日动量；
+            2. `ret_60`：60 日动量；
+            3. `ret_5`：5 日短期反转；
+            4. `ma_gap_20`：20 日均线偏离；
+            5. `ma_gap_60`：60 日均线偏离；
+            6. `volatility_20`：20 日波动率惩罚；
+            7. `volume_ratio_20`：成交量相对强度；
+            8. `turnover_20`：换手率活跃度。
+
+            ## 重要限制
+
+            当前仍然不是实盘系统。
 
             尚未处理：
 
-            1. 停牌；
+            1. 停牌和复牌；
             2. 涨跌停无法成交；
             3. ST 股票过滤；
             4. 退市股票造成的幸存者偏差；
             5. 指数成分历史变动；
-            6. 行业中性；
-            7. 滑点和冲击成本；
-            8. 样本外滚动验证；
-            9. 机器学习横截面选股。
+            6. 行业中性化；
+            7. 市值中性化；
+            8. 滑点和冲击成本；
+            9. 严格样本外滚动验证；
+            10. 机器学习训练和模型仓库部署。
 
-            ## 下一阶段：V4
+            ## 下一阶段：V5
 
-            下一阶段应从“单股择时”升级为“横截面选股”：
+            V5 建议加入机器学习：
 
-            1. 多股票批量读取；
-            2. 构造动量、反转、波动率、成交量、均线偏离等因子；
-            3. 构造未来 5 日或 10 日收益标签；
-            4. 用 LightGBM 或 PyTorch MLP 训练股票评分模型；
-            5. 输出每日 Top-K 股票组合；
-            6. 做组合净值回测。
+            1. 构造未来 5 日或 10 日收益标签；
+            2. 生成训练集、验证集、测试集；
+            3. 用 LightGBM 或 PyTorch MLP 训练股票评分模型；
+            4. 把模型保存到 Hugging Face Model repo；
+            5. 当前 Space 从 Model repo 加载模型并做在线推理。
             """
         )
 
