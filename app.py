@@ -57,10 +57,35 @@ TOP_STOCKS_API_URL = os.getenv(
     "https://hujka-a-share-top-stocks-api.hf.space/api/top_stocks",
 )
 TOP_STOCKS_API_TIMEOUT_SECONDS = max(3.0, env_float("ASHARE_TOP_STOCKS_API_TIMEOUT_SECONDS", 10.0))
-FREE_CHAT_MODEL = os.getenv("ASHARE_FREE_CHAT_MODEL", "Qwen/Qwen2.5-0.5B-Instruct")
-HF_TOKEN = os.getenv("HF_TOKEN", "")
-ENABLE_HF_FREE_CHAT = os.getenv("ASHARE_ENABLE_HF_FREE_CHAT", "0").lower() in {"1", "true", "yes"}
-HF_CHAT_TIMEOUT_SECONDS = max(3.0, env_float("ASHARE_HF_CHAT_TIMEOUT_SECONDS", 12.0))
+FREE_CHAT_MODEL = os.getenv("ASHARE_FREE_CHAT_MODEL", "Qwen/Qwen2.5-3B-Instruct")
+FREE_CHAT_MODEL_FALLBACKS = [
+    m.strip()
+    for m in os.getenv(
+        "ASHARE_FREE_CHAT_MODEL_FALLBACKS",
+        "HuggingFaceH4/zephyr-7b-beta,meta-llama/Llama-3.2-3B-Instruct,Qwen/Qwen2.5-1.5B-Instruct",
+    ).split(",")
+    if m.strip()
+]
+HF_TOKEN = os.getenv("HF_TOKEN", "") or os.getenv("HUGGING_FACE_HUB_TOKEN", "")
+HF_ROUTER_CHAT_URL = os.getenv(
+    "ASHARE_HF_ROUTER_URL",
+    "https://router.huggingface.co/v1/chat/completions",
+)
+HF_LEGACY_INFERENCE_URL = os.getenv(
+    "ASHARE_HF_LEGACY_INFERENCE_URL",
+    "https://api-inference.huggingface.co/models/{model}",
+)
+_ENABLE_HF_FREE_CHAT_RAW = os.getenv("ASHARE_ENABLE_HF_FREE_CHAT", "auto").strip().lower()
+HF_CHAT_TIMEOUT_SECONDS = max(5.0, env_float("ASHARE_HF_CHAT_TIMEOUT_SECONDS", 25.0))
+HF_CHAT_MAX_TOKENS = max(120, env_int("ASHARE_HF_CHAT_MAX_TOKENS", 420))
+
+
+def hf_free_chat_enabled() -> bool:
+    if _ENABLE_HF_FREE_CHAT_RAW in {"0", "false", "no", "off"}:
+        return False
+    if _ENABLE_HF_FREE_CHAT_RAW in {"1", "true", "yes", "on"}:
+        return True
+    return bool(HF_TOKEN)
 
 REPO_ROOT = Path(__file__).resolve().parent
 QUANTLAB_SCORES_PATH = REPO_ROOT / "artifacts" / "scores" / "latest_scores.csv"
@@ -475,7 +500,16 @@ def environment_diagnosis():
                 "error": str(e)
             }
 
+    result["recommendation_chat"] = {
+        "enabled": hf_free_chat_enabled(),
+        "has_hf_token": bool(HF_TOKEN),
+        "primary_model": FREE_CHAT_MODEL,
+        "fallback_models": FREE_CHAT_MODEL_FALLBACKS,
+        "router_url": HF_ROUTER_CHAT_URL,
+    }
+
     test_url("test_huggingface_network", "https://huggingface.co")
+    test_url("test_hf_router", "https://router.huggingface.co")
     test_url("test_eastmoney_base", "https://push2his.eastmoney.com")
     test_url("test_sina_base", "https://finance.sina.com.cn")
     test_url("test_sina_finance", "https://finance.sina.com.cn")
@@ -2699,70 +2733,158 @@ def recommendation_context_text(recommend_df) -> str:
     return "\n".join(lines) if lines else "当前推荐结果缺少可读字段。"
 
 
-def rule_based_recommendation_chat(message: str, recommend_df) -> str:
-    context = recommendation_context_text(recommend_df)
-
-    if context.startswith("当前还没有"):
-        return "请先点击左侧“刷新推荐”，我就能基于推荐表帮你解释排序、风险和候选差异。"
-
+def _recommendation_df(recommend_df) -> pd.DataFrame:
     if isinstance(recommend_df, list):
-        df = pd.DataFrame(recommend_df)
-    else:
-        df = recommend_df.copy() if isinstance(recommend_df, pd.DataFrame) else pd.DataFrame()
+        return pd.DataFrame(recommend_df)
+    if isinstance(recommend_df, pd.DataFrame):
+        return recommend_df.copy()
+    return pd.DataFrame()
 
-    if df.empty:
-        return "当前推荐表为空。请先刷新推荐。"
 
-    text = str(message or "")
-    if "综合评分" in df.columns:
-        df["综合评分"] = pd.to_numeric(df["综合评分"], errors="coerce")
-    else:
-        df["综合评分"] = np.nan
-    top_df = df.sort_values("综合评分", ascending=False).head(3)
+def _pick_row_label(row: pd.Series) -> str:
+    code = str(row.get("代码", "")).strip()
+    name = str(row.get("名称", "")).strip()
+    if name and name != code and name != "nan":
+        return f"{name}（{code}）"
+    return code or "未知标的"
 
-    if any(keyword in text for keyword in ["风险", "回撤", "危险", "避开", "谨慎"]):
-        risk_cols = [col for col in ["代码", "建议动作", "技术风险", "RSI", "近20日涨跌"] if col in df.columns]
-        if "建议动作" in df.columns:
-            risky = df[
-                df["建议动作"].astype(str).str.contains("减仓|卖出|观察|不追高|回避", regex=True, na=False)
-            ]
-        else:
-            risky = pd.DataFrame()
 
-        if risky.empty:
-            risky = df.tail(min(3, len(df)))
+def _summarize_recommendation_row(row: pd.Series, rank: int) -> str:
+    label = _pick_row_label(row)
+    score = row.get("综合评分", "")
+    action = row.get("建议动作", "")
+    sector = row.get("所属板块", "")
+    reason = str(row.get("技术理由", "")).strip()
+    risk = str(row.get("技术风险", "")).strip()
 
-        return "我会先看这些风险点：\n" + risky[risk_cols].head(5).to_string(index=False)
+    parts = [f"{rank}. {label}"]
+    if str(score) not in {"", "nan"}:
+        parts.append(f"评分 {score}")
+    if str(action) not in {"", "nan"}:
+        parts.append(f"建议「{action}」")
+    if str(sector) not in {"", "nan"}:
+        parts.append(f"板块 {sector}")
+    if reason:
+        parts.append(f"理由：{reason}")
+    if risk:
+        parts.append(f"风险：{risk}")
+    return "；".join(parts)
 
-    if any(keyword in text for keyword in ["为什么", "原因", "解释", "逻辑"]):
-        cols = [col for col in ["代码", "综合评分", "建议动作", "技术理由", "技术风险", "所属板块"] if col in df.columns]
-        return "当前排序主要由技术评分、趋势、波动和仓位建议综合决定。前几项是：\n" + top_df[cols].to_string(index=False)
 
-    if any(keyword in text for keyword in ["哪个", "推荐", "买", "关注", "前几"]):
-        cols = [col for col in ["代码", "综合评分", "建议动作", "推荐来源", "所属板块", "技术理由"] if col in df.columns]
-        return "从当前推荐表看，优先关注这些，但仍建议分批和二次核验：\n" + top_df[cols].to_string(index=False)
-
+def recommendation_chat_system_prompt() -> str:
     return (
-        "我可以基于左侧推荐表做解释。当前前几项是：\n"
-        + context
-        + "\n\n你可以问：为什么排第一、哪些风险最大、ETF和股票怎么搭配。"
+        "你是「推荐解读助手」，帮助中老年股民理解左侧候选推荐表。\n"
+        "硬性规则：\n"
+        "1. 只能使用用户提供的推荐表字段，禁止编造价格、新闻、资金数据。\n"
+        "2. 直接回答问题，禁止重复「我可以帮你」「请刷新推荐」等套话。\n"
+        "3. 必须点名具体股票/ETF（名称+代码）、评分、建议动作、板块、技术理由/风险。\n"
+        "4. 用通俗中文，分 2-4 点，每点 1-2 句，总长 120-280 字。\n"
+        "5. 结尾一句风险提示：仅供参考，不构成投资建议。\n"
+        "6. 若信息不足，说明缺什么字段，不要泛泛而谈。"
     )
 
 
-def call_free_hf_chat_model(message: str, recommend_df) -> Optional[str]:
-    if not ENABLE_HF_FREE_CHAT or not HF_TOKEN:
+def build_recommendation_chat_messages(
+    message: str,
+    recommend_df,
+    history: Optional[List[Dict]] = None,
+) -> List[Dict[str, str]]:
+    context = recommendation_context_text(recommend_df)
+    messages = [{"role": "system", "content": recommendation_chat_system_prompt()}]
+
+    if not context.startswith("当前还没有"):
+        messages.append({
+            "role": "user",
+            "content": f"【当前推荐表】\n{context}\n\n请先阅读以上数据，后续问题都基于它回答。",
+        })
+        messages.append({
+            "role": "assistant",
+            "content": "好的，我会只根据推荐表里的名称、评分、建议动作、板块和技术理由来解读。",
+        })
+
+    for item in (history or [])[-6:]:
+        role = str(item.get("role", "")).strip()
+        content = str(item.get("content", "")).strip()
+        if role in {"user", "assistant"} and content:
+            messages.append({"role": role, "content": content})
+
+    messages.append({"role": "user", "content": message})
+    return messages
+
+
+def _extract_chat_completion_text(data: object) -> Optional[str]:
+    if not isinstance(data, dict):
+        return None
+
+    choices = data.get("choices")
+    if isinstance(choices, list) and choices:
+        message = choices[0].get("message", {})
+        if isinstance(message, dict):
+            content = str(message.get("content", "")).strip()
+            if content:
+                return content
+
+    generated = str(data.get("generated_text", "")).strip()
+    return generated or None
+
+
+def call_hf_router_chat_model(
+    message: str,
+    recommend_df,
+    history: Optional[List[Dict]] = None,
+    model_name: Optional[str] = None,
+) -> Optional[str]:
+    if not HF_TOKEN:
+        return None
+
+    import requests
+
+    model_name = model_name or FREE_CHAT_MODEL
+    messages = build_recommendation_chat_messages(message, recommend_df, history)
+
+    try:
+        response = requests.post(
+            HF_ROUTER_CHAT_URL,
+            headers={
+                "Authorization": f"Bearer {HF_TOKEN}",
+                "Content-Type": "application/json",
+            },
+            json={
+                "model": model_name,
+                "messages": messages,
+                "max_tokens": HF_CHAT_MAX_TOKENS,
+                "temperature": 0.35,
+            },
+            timeout=HF_CHAT_TIMEOUT_SECONDS,
+        )
+
+        if response.status_code == 503:
+            return None
+
+        response.raise_for_status()
+        return _extract_chat_completion_text(response.json())
+    except Exception:
+        return None
+
+
+def call_hf_legacy_text_model(
+    message: str,
+    recommend_df,
+    model_name: str,
+) -> Optional[str]:
+    if not HF_TOKEN:
         return None
 
     import requests
 
     context = recommendation_context_text(recommend_df)
     prompt = (
-        "你是A股辅助研究助手，只能基于用户给出的推荐表上下文回答。"
-        "不要编造实时数据，不要给确定性投资建议。回答要简短、中文。\n\n"
-        f"推荐表上下文：\n{context}\n\n用户问题：{message}\n\n回答："
+        f"{recommendation_chat_system_prompt()}\n\n"
+        f"推荐表：\n{context}\n\n"
+        f"用户问题：{message}\n\n"
+        "请用中文直接回答："
     )
-    model_path = urllib.parse.quote(FREE_CHAT_MODEL, safe="")
-    url = f"https://api-inference.huggingface.co/models/{model_path}"
+    url = HF_LEGACY_INFERENCE_URL.format(model=urllib.parse.quote(model_name, safe=""))
 
     try:
         response = requests.post(
@@ -2771,26 +2893,139 @@ def call_free_hf_chat_model(message: str, recommend_df) -> Optional[str]:
             json={
                 "inputs": prompt,
                 "parameters": {
-                    "max_new_tokens": 220,
-                    "temperature": 0.3,
+                    "max_new_tokens": min(HF_CHAT_MAX_TOKENS, 320),
+                    "temperature": 0.35,
                     "return_full_text": False,
                 },
             },
             timeout=HF_CHAT_TIMEOUT_SECONDS,
         )
+        if response.status_code == 503:
+            return None
         response.raise_for_status()
         data = response.json()
-
         if isinstance(data, list) and data:
-            return str(data[0].get("generated_text", "")).strip() or None
-
-        if isinstance(data, dict):
-            return str(data.get("generated_text", "")).strip() or None
-
+            text = str(data[0].get("generated_text", "")).strip()
+            return text or None
+        return _extract_chat_completion_text(data)
     except Exception:
         return None
 
+
+def call_free_hf_chat_model(
+    message: str,
+    recommend_df,
+    history: Optional[List[Dict]] = None,
+) -> Optional[str]:
+    if not hf_free_chat_enabled():
+        return None
+
+    models = [FREE_CHAT_MODEL] + [m for m in FREE_CHAT_MODEL_FALLBACKS if m != FREE_CHAT_MODEL]
+
+    for model_name in models:
+        answer = call_hf_router_chat_model(
+            message=message,
+            recommend_df=recommend_df,
+            history=history,
+            model_name=model_name,
+        )
+        if answer and len(answer) >= 12:
+            return answer
+
+        answer = call_hf_legacy_text_model(message, recommend_df, model_name)
+        if answer and len(answer) >= 12:
+            return answer
+
     return None
+
+
+def rule_based_recommendation_chat(message: str, recommend_df) -> str:
+    context = recommendation_context_text(recommend_df)
+
+    if context.startswith("当前还没有"):
+        return "请先点击左侧「刷新推荐」。刷新后我可以根据表里的名称、评分和操作建议，帮你解释为什么排在前面、哪些需要谨慎。"
+
+    df = _recommendation_df(recommend_df)
+    if df.empty:
+        return "推荐表还是空的。请先刷新推荐，再问我「为什么排第一」或「哪些风险大」。"
+
+    text = str(message or "")
+    if "综合评分" in df.columns:
+        df["综合评分"] = pd.to_numeric(df["综合评分"], errors="coerce")
+    else:
+        df["综合评分"] = np.nan
+
+    ranked = df.sort_values("综合评分", ascending=False).reset_index(drop=True)
+    top_rows = [ranked.iloc[i] for i in range(min(3, len(ranked)))]
+    top_lines = [_summarize_recommendation_row(row, i + 1) for i, row in enumerate(top_rows)]
+
+    if any(keyword in text for keyword in ["风险", "回撤", "危险", "避开", "谨慎"]):
+        if "建议动作" in df.columns:
+            risky = df[
+                df["建议动作"].astype(str).str.contains("减仓|卖出|观察|不追高|回避", regex=True, na=False)
+            ]
+        else:
+            risky = pd.DataFrame()
+
+        if risky.empty:
+            risky = ranked.tail(min(3, len(ranked)))
+
+        lines = []
+        for i, (_, row) in enumerate(risky.head(5).iterrows()):
+            lines.append(_summarize_recommendation_row(row, i + 1))
+
+        return (
+            "【规则解读】结合当前表，更需要先盯风险的是：\n"
+            + "\n".join(lines)
+            + "\n\n操作上建议：高分也不追涨，先看 RSI 是否过热、近 20 日涨幅是否过大。仅供参考，不构成投资建议。"
+        )
+
+    if any(keyword in text for keyword in ["为什么", "原因", "解释", "逻辑", "第一"]):
+        if not top_rows:
+            return "表里还没有可排序的评分。请先刷新推荐。"
+
+        leader = top_rows[0]
+        leader_label = _pick_row_label(leader)
+        leader_reason = str(leader.get("技术理由", "")).strip() or "技术理由字段为空"
+        leader_risk = str(leader.get("技术风险", "")).strip()
+
+        return (
+            f"【规则解读】{leader_label} 排在最前，主要是因为综合评分更高，且建议动作相对更积极。\n"
+            f"- 技术理由：{leader_reason}\n"
+            f"- 需要留意：{leader_risk or '暂无明显风险提示'}\n"
+            f"- 其他候选：\n" + "\n".join(top_lines[1:])
+            + "\n\n这只是基于历史走势的规则排序，不是买入指令。仅供参考，不构成投资建议。"
+        )
+
+    if any(keyword in text for keyword in ["etf", "ETF", "搭配", "组合", "分散"]):
+        etf_rows = df[df.get("类型", pd.Series(dtype=str)).astype(str).str.contains("ETF", na=False)]
+        stock_rows = df[~df.index.isin(etf_rows.index)] if not etf_rows.empty else df
+
+        lines = ["【规则解读】搭配思路（基于当前表，不是固定配方）："]
+        if not etf_rows.empty:
+            lines.append("ETF 候选：" + "；".join(_pick_row_label(etf_rows.iloc[i]) for i in range(min(2, len(etf_rows)))))
+        if not stock_rows.empty:
+            lines.append("个股候选：" + "；".join(_pick_row_label(stock_rows.iloc[i]) for i in range(min(2, len(stock_rows)))))
+        lines.append("通常可用 ETF 做底仓平滑波动，再用 1-2 只评分靠前的个股做增强，但别超过自己的风险承受能力。")
+        lines.append("仅供参考，不构成投资建议。")
+        return "\n".join(lines)
+
+    if any(keyword in text for keyword in ["哪个", "推荐", "买", "关注", "前几", "最好"]):
+        return (
+            "【规则解读】如果只想先看 2-3 个，我会从当前表这样理解：\n"
+            + "\n".join(top_lines)
+            + "\n\n更稳妥的做法是分批观察，不要一次性重仓。仅供参考，不构成投资建议。"
+        )
+
+    return (
+        "【规则解读】我理解你的问题是想快速看懂这张推荐表。当前靠前的候选是：\n"
+        + "\n".join(top_lines)
+        + "\n\n你可以继续问：\n"
+        "1. 为什么排第一？\n"
+        "2. 哪些风险最大？\n"
+        "3. ETF 和股票怎么搭配？\n"
+        "（若 Space 已配置 HF Token，会自动切换为更强的免费 AI 解读。）"
+    )
 
 
 def recommendation_chat(message: str, history, recommend_df):
@@ -2800,10 +3035,16 @@ def recommendation_chat(message: str, history, recommend_df):
     if not message:
         return history, ""
 
-    answer = call_free_hf_chat_model(message, recommend_df)
+    answer = call_free_hf_chat_model(message, recommend_df, history=history)
+    used_ai = bool(answer)
 
     if not answer:
         answer = rule_based_recommendation_chat(message, recommend_df)
+    elif answer.startswith("【规则解读】"):
+        used_ai = False
+
+    if used_ai and "不构成投资建议" not in answer and "仅供参考" not in answer:
+        answer = answer.rstrip() + "\n\n仅供参考，不构成投资建议。"
 
     history = list(history)
     history.append({"role": "user", "content": message})
@@ -3147,10 +3388,15 @@ with gr.Blocks(title="A股/ETF 智能持仓助手") as demo:
 
         gr.Markdown("## 推荐解读")
         gr.Markdown(
-            "结合左侧候选推荐结果提问。对话框可拖拽右下角调整高度。"
+            f"""
+            结合左侧候选推荐结果提问，支持**多轮对话**（会记住上文）。  
+            - **AI 模式**：Space 上检测到 Hugging Face Token 时自动启用，默认模型 `{FREE_CHAT_MODEL}`（免费推理）。  
+            - **规则模式**：AI 繁忙或未配置 Token 时回退，回答会带「【规则解读】」前缀。  
+            对话框可拖拽右下角调整高度。
+            """
         )
         recommend_chatbot = gr.Chatbot(
-            label="免费解读助手",
+            label="智能解读助手",
             height=480,
             min_height=360,
             max_height=900,
