@@ -1,7 +1,12 @@
 import tempfile
 import traceback
+import os
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from functools import lru_cache
+from pathlib import Path
 from typing import Dict, List, Tuple, Optional
 
 import html
@@ -18,6 +23,26 @@ import matplotlib.pyplot as plt
 
 
 TRADING_DAYS_PER_YEAR = 252
+
+
+def env_int(name: str, default: int) -> int:
+    try:
+        return int(os.getenv(name, str(default)))
+    except Exception:
+        return default
+
+
+def env_float(name: str, default: float) -> float:
+    try:
+        return float(os.getenv(name, str(default)))
+    except Exception:
+        return default
+
+
+MAX_ANALYSIS_WORKERS = max(1, env_int("ASHARE_MAX_WORKERS", 4))
+CACHE_TTL_SECONDS = max(0, env_int("ASHARE_CACHE_TTL_SECONDS", 6 * 60 * 60))
+CACHE_DIR = Path(os.getenv("ASHARE_CACHE_DIR", "/tmp/ashare_strategy_cache"))
+NEWS_TIMEOUT_SECONDS = max(2.0, env_float("ASHARE_NEWS_TIMEOUT_SECONDS", 6.0))
 
 
 # ============================================================
@@ -130,6 +155,10 @@ def map_adjust_label_for_etf(adjust_label: str) -> str:
         return "hfq"
 
     return ""
+
+
+def adjust_cache_token(adjust_label: str) -> str:
+    return map_adjust_label_for_stock(adjust_label) or "none"
 
 
 def calculate_max_drawdown(nav: pd.Series) -> float:
@@ -366,13 +395,82 @@ def environment_diagnosis():
 
 @dataclass
 class DataAgentConfig:
-    retry_times: int = 3
+    retry_times: int = 2
     min_rows: int = 80
+    retry_backoff_seconds: float = 0.8
+    cache_ttl_seconds: int = CACHE_TTL_SECONDS
+    cache_dir: str = str(CACHE_DIR)
 
 
 class DataAgent:
     def __init__(self, config: Optional[DataAgentConfig] = None):
         self.config = config or DataAgentConfig()
+        self.cache_dir = Path(self.config.cache_dir)
+        self.cache_dir.mkdir(parents=True, exist_ok=True)
+
+    def cache_path(
+        self,
+        symbol: str,
+        start_date: str,
+        end_date: str,
+        adjust_label: str
+    ) -> Path:
+        symbol = normalize_symbol(symbol)
+        start_date = normalize_date(start_date)
+        end_date = normalize_date(end_date)
+        adjust = adjust_cache_token(adjust_label)
+        return self.cache_dir / f"daily_{symbol}_{start_date}_{end_date}_{adjust}.pkl"
+
+    def read_disk_cache(
+        self,
+        symbol: str,
+        start_date: str,
+        end_date: str,
+        adjust_label: str
+    ) -> Optional[pd.DataFrame]:
+        if self.config.cache_ttl_seconds <= 0:
+            return None
+
+        path = self.cache_path(symbol, start_date, end_date, adjust_label)
+
+        if not path.exists():
+            return None
+
+        try:
+            if time.time() - path.stat().st_mtime > self.config.cache_ttl_seconds:
+                return None
+
+            df = pd.read_pickle(path)
+
+            if isinstance(df, pd.DataFrame) and not df.empty:
+                df.attrs["cache_hit"] = "disk"
+                return df
+
+        except Exception:
+            return None
+
+        return None
+
+    def write_disk_cache(
+        self,
+        symbol: str,
+        start_date: str,
+        end_date: str,
+        adjust_label: str,
+        df: pd.DataFrame
+    ):
+        if self.config.cache_ttl_seconds <= 0 or df is None or df.empty:
+            return
+
+        try:
+            path = self.cache_path(symbol, start_date, end_date, adjust_label)
+            tmp_path = path.with_name(
+                f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp"
+            )
+            df.to_pickle(tmp_path)
+            os.replace(tmp_path, path)
+        except Exception:
+            pass
 
     @staticmethod
     def standardize_dataframe(df: pd.DataFrame, symbol: str, asset_type: str) -> pd.DataFrame:
@@ -451,7 +549,6 @@ class DataAgent:
         end_date: str,
         adjust_label: str
     ) -> pd.DataFrame:
-        import time
         import akshare as ak
 
         symbol = normalize_symbol(symbol)
@@ -464,8 +561,6 @@ class DataAgent:
 
         for attempt in range(1, self.config.retry_times + 1):
             try:
-                time.sleep(1.2 * attempt)
-
                 df = ak.stock_zh_a_daily(
                     symbol=ak_symbol,
                     start_date=start_date,
@@ -485,7 +580,8 @@ class DataAgent:
 
             except Exception as e:
                 last_error = e
-                time.sleep(2.5 * attempt)
+                if attempt < self.config.retry_times:
+                    time.sleep(self.config.retry_backoff_seconds * attempt)
 
         raise ValueError(
             "股票日线读取失败。\n"
@@ -501,7 +597,6 @@ class DataAgent:
         end_date: str,
         adjust_label: str
     ) -> pd.DataFrame:
-        import time
         import akshare as ak
 
         symbol = normalize_symbol(symbol)
@@ -513,8 +608,6 @@ class DataAgent:
 
         for attempt in range(1, self.config.retry_times + 1):
             try:
-                time.sleep(1.2 * attempt)
-
                 df = ak.fund_etf_hist_em(
                     symbol=symbol,
                     period="daily",
@@ -535,7 +628,8 @@ class DataAgent:
 
             except Exception as e:
                 last_error = e
-                time.sleep(2.5 * attempt)
+                if attempt < self.config.retry_times:
+                    time.sleep(self.config.retry_backoff_seconds * attempt)
 
         raise ValueError(
             "ETF日线读取失败。\n"
@@ -553,14 +647,23 @@ class DataAgent:
         validate_date_range(start_date, end_date, min_days=180)
 
         symbol = normalize_symbol(symbol)
+        start_date = normalize_date(start_date)
+        end_date = normalize_date(end_date)
+
+        cached_df = self.read_disk_cache(symbol, start_date, end_date, adjust_label)
+        if cached_df is not None:
+            return cached_df
 
         if is_probable_etf(symbol):
             try:
-                return self.fetch_etf_daily(symbol, start_date, end_date, adjust_label)
+                df = self.fetch_etf_daily(symbol, start_date, end_date, adjust_label)
             except Exception:
-                return self.fetch_stock_daily(symbol, start_date, end_date, adjust_label)
+                df = self.fetch_stock_daily(symbol, start_date, end_date, adjust_label)
+        else:
+            df = self.fetch_stock_daily(symbol, start_date, end_date, adjust_label)
 
-        return self.fetch_stock_daily(symbol, start_date, end_date, adjust_label)
+        self.write_disk_cache(symbol, start_date, end_date, adjust_label, df)
+        return df
 
 
 DATA_AGENT = DataAgent()
@@ -798,7 +901,7 @@ class NewsAgent:
             )
         }
 
-        response = requests.get(url, headers=headers, timeout=15)
+        response = requests.get(url, headers=headers, timeout=NEWS_TIMEOUT_SECONDS)
         response.raise_for_status()
 
         root = ET.fromstring(response.content)
@@ -1376,6 +1479,61 @@ def analyze_one_asset(
     return row, signal_df, news_df
 
 
+def analyze_assets_concurrently(
+    symbols: List[str],
+    start_date: str,
+    end_date: str,
+    adjust_label: str,
+    risk_preference: str,
+    holdings: Optional[Dict[str, float]] = None,
+    use_news: bool = False
+) -> Tuple[List[Dict], Dict[str, pd.DataFrame], Dict[str, pd.DataFrame], List[Dict]]:
+    rows = []
+    detail_data = {}
+    news_data = {}
+    errors = []
+    holdings = holdings or {}
+
+    if not symbols:
+        return rows, detail_data, news_data, errors
+
+    worker_count = min(MAX_ANALYSIS_WORKERS, len(symbols))
+
+    def task(symbol: str):
+        current_weight = holdings.get(symbol, 0.0)
+        row, df, news_df = analyze_one_asset(
+            symbol=symbol,
+            start_date=start_date,
+            end_date=end_date,
+            adjust_label=adjust_label,
+            risk_preference=risk_preference,
+            current_weight=current_weight,
+            use_news=use_news
+        )
+        return symbol, row, df, news_df
+
+    with ThreadPoolExecutor(max_workers=worker_count) as executor:
+        future_to_symbol = {
+            executor.submit(task, symbol): symbol
+            for symbol in symbols
+        }
+
+        for future in as_completed(future_to_symbol):
+            symbol = future_to_symbol[future]
+            try:
+                result_symbol, row, df, news_df = future.result()
+                rows.append(row)
+                detail_data[result_symbol] = df
+                news_data[result_symbol] = news_df
+            except Exception as e:
+                errors.append({
+                    "代码": symbol,
+                    "错误": str(e)
+                })
+
+    return rows, detail_data, news_data, errors
+
+
 # ============================================================
 # 9. 推荐池
 # ============================================================
@@ -1408,30 +1566,16 @@ def run_recommendation_pool(
     adjust_label: str,
     top_n: int
 ):
-    rows = []
-    errors = []
-
     symbols = RECOMMEND_POOLS.get(pool_name, RECOMMEND_POOLS["混合候选"])
-
-    for symbol in symbols:
-        try:
-            row, _, _ = analyze_one_asset(
-                symbol=symbol,
-                start_date=start_date,
-                end_date=end_date,
-                adjust_label=adjust_label,
-                risk_preference=risk_preference,
-                current_weight=0.0,
-                use_news=False
-            )
-
-            rows.append(row)
-
-        except Exception as e:
-            errors.append({
-                "代码": symbol,
-                "错误": str(e)
-            })
+    rows, _, _, errors = analyze_assets_concurrently(
+        symbols=symbols,
+        start_date=start_date,
+        end_date=end_date,
+        adjust_label=adjust_label,
+        risk_preference=risk_preference,
+        holdings={},
+        use_news=False
+    )
 
     if not rows:
         return (
@@ -1495,34 +1639,15 @@ def run_portfolio_assistant(
         if not symbols:
             raise ValueError("请至少输入一个股票或ETF代码。")
 
-        rows = []
-        detail_data = {}
-        news_data = {}
-        errors = []
-
-        for symbol in symbols:
-            try:
-                current_weight = holdings.get(symbol, 0.0)
-
-                row, df, news_df = analyze_one_asset(
-                    symbol=symbol,
-                    start_date=start_date,
-                    end_date=end_date,
-                    adjust_label=adjust_label,
-                    risk_preference=risk_preference,
-                    current_weight=current_weight,
-                    use_news=use_news
-                )
-
-                rows.append(row)
-                detail_data[symbol] = df
-                news_data[symbol] = news_df
-
-            except Exception as e:
-                errors.append({
-                    "代码": symbol,
-                    "错误": str(e)
-                })
+        rows, detail_data, news_data, errors = analyze_assets_concurrently(
+            symbols=symbols,
+            start_date=start_date,
+            end_date=end_date,
+            adjust_label=adjust_label,
+            risk_preference=risk_preference,
+            holdings=holdings,
+            use_news=use_news
+        )
 
         if not rows:
             raise ValueError(f"所有代码都分析失败：{errors}")
