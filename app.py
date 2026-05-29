@@ -4,6 +4,10 @@ from dataclasses import dataclass
 from functools import lru_cache
 from typing import Dict, List, Tuple, Optional
 
+import html
+import urllib.parse
+import xml.etree.ElementTree as ET
+
 import gradio as gr
 import numpy as np
 import pandas as pd
@@ -20,20 +24,22 @@ TRADING_DAYS_PER_YEAR = 252
 # 0. 产品定位
 # ============================================================
 #
-# V5 家庭版 A股/ETF 智能辅助决策系统
+# V6 家庭版 A股 / ETF 智能辅助决策系统
 #
 # 面向用户：
 # - 长期炒股，但不想看复杂代码和模型参数的人；
 # - 输入几个股票/ETF代码；
-# - 系统输出：是否买入、卖出、持有、观察、减仓，以及仓位如何调整。
+# - 输入当前持仓；
+# - 系统结合技术面、持仓风险、新闻要点，输出：
+#   买入、持有、观察、减仓、卖出，以及仓位调整建议。
 #
 # 设计原则：
 # 1. Python 3.13 兼容；
 # 2. 保持 AKShare 数据源；
 # 3. 支持 A 股和 ETF；
-# 4. 页面左侧为候选推荐，右侧为主分析区；
-# 5. 不做自动交易，不输出确定性收益承诺；
-# 6. 所有建议均为辅助决策，不构成投资建议。
+# 4. 左侧 1/4 为候选推荐，右侧 3/4 为主分析区；
+# 5. 新闻只作为辅助调整，不直接替代技术面和风险判断；
+# 6. 所有输出均为辅助决策，不构成投资建议。
 
 
 # ============================================================
@@ -94,8 +100,10 @@ def to_akshare_stock_symbol(symbol: str) -> str:
 def is_probable_etf(symbol: str) -> bool:
     symbol = normalize_symbol(symbol)
 
-    # 常见 ETF：上交所 51/52/56/58 开头，深交所 159/15 开头。
-    if symbol.startswith(("510", "511", "512", "513", "515", "516", "517", "518", "560", "561", "562", "563", "588")):
+    if symbol.startswith((
+        "510", "511", "512", "513", "515", "516", "517", "518",
+        "560", "561", "562", "563", "588"
+    )):
         return True
 
     if symbol.startswith(("159", "150", "161", "162")):
@@ -115,7 +123,6 @@ def map_adjust_label_for_stock(adjust_label: str) -> str:
 
 
 def map_adjust_label_for_etf(adjust_label: str) -> str:
-    # AKShare fund_etf_hist_em 常用 qfq/hfq/空字符串。
     if adjust_label == "前复权":
         return "qfq"
 
@@ -175,11 +182,13 @@ def parse_symbol_text(symbol_text: str) -> List[str]:
 def parse_holdings_text(holdings_text: str) -> Dict[str, float]:
     """
     支持格式：
+
     600519,20
     300750,15
     510300,30
 
     或：
+
     600519:20
     300750:15
     510300:30
@@ -311,6 +320,7 @@ def environment_diagnosis():
     def test_url(name: str, url: str):
         try:
             import requests
+            import time
 
             start_time = time.time()
 
@@ -345,6 +355,7 @@ def environment_diagnosis():
     test_url("test_huggingface_network", "https://huggingface.co")
     test_url("test_eastmoney_base", "https://push2his.eastmoney.com")
     test_url("test_sina_base", "https://finance.sina.com.cn")
+    test_url("test_google_news", "https://news.google.com")
 
     return result
 
@@ -547,7 +558,6 @@ class DataAgent:
             try:
                 return self.fetch_etf_daily(symbol, start_date, end_date, adjust_label)
             except Exception:
-                # 有些 ETF 接口临时不稳，尝试 stock_zh_a_daily 兜底。
                 return self.fetch_stock_daily(symbol, start_date, end_date, adjust_label)
 
         return self.fetch_stock_daily(symbol, start_date, end_date, adjust_label)
@@ -615,7 +625,7 @@ def check_data_source(symbol: str, start_date: str, end_date: str, adjust_label:
 
 
 # ============================================================
-# 4. SignalAgent：信号计算
+# 4. SignalAgent：技术信号
 # ============================================================
 
 class SignalAgent:
@@ -683,7 +693,331 @@ SIGNAL_AGENT = SignalAgent()
 
 
 # ============================================================
-# 5. DecisionAgent：给普通用户看的建议
+# 5. NewsAgent：相关新闻与事件影响
+# ============================================================
+
+class NewsAgent:
+    """
+    新闻 Agent。
+
+    当前不依赖外部 LLM token。
+    逻辑：
+    1. 优先尝试 AKShare 个股新闻；
+    2. 再尝试 Google News RSS；
+    3. 用关键词规则打分；
+    4. 输出新闻面偏利好、偏利空或中性；
+    5. 新闻最多调整综合分 ±10，避免新闻标题噪声过度影响决策。
+    """
+
+    POSITIVE_KEYWORDS = [
+        "预增", "增长", "大增", "扭亏", "回购", "增持", "中标", "订单",
+        "获批", "突破", "创新高", "分红", "派息", "净流入", "买入评级",
+        "上调评级", "机构看好", "扩产", "合作", "战略合作", "并购", "重组",
+        "业绩超预期", "超预期", "盈利改善", "龙头", "景气", "复苏", "提振",
+        "利好", "强势", "放量上涨"
+    ]
+
+    NEGATIVE_KEYWORDS = [
+        "预亏", "亏损", "下滑", "大跌", "暴跌", "跌停", "减持", "清仓",
+        "处罚", "监管", "问询", "立案", "被查", "诉讼", "退市", "停牌",
+        "爆雷", "债务", "违约", "商誉减值", "裁员", "高管离职", "下调评级",
+        "风险提示", "不及预期", "产能过剩", "价格战", "毛利率下降", "利空",
+        "放量下跌", "资金流出"
+    ]
+
+    MACRO_RISK_KEYWORDS = [
+        "美联储", "加息", "降息", "通胀", "汇率", "人民币", "关税",
+        "地缘", "冲突", "制裁", "出口限制", "流动性", "房地产风险",
+        "信用风险", "系统性风险"
+    ]
+
+    ETF_KEYWORDS = {
+        "510300": "沪深300 ETF",
+        "510500": "中证500 ETF",
+        "159915": "创业板 ETF",
+        "588000": "科创50 ETF",
+        "510880": "红利 ETF",
+        "512890": "红利低波 ETF",
+        "515180": "中证红利 ETF",
+        "512100": "中证1000 ETF",
+    }
+
+    STOCK_NAME_FALLBACK = {
+        "600519": "贵州茅台",
+        "300750": "宁德时代",
+        "000001": "平安银行",
+        "600036": "招商银行",
+        "601318": "中国平安",
+        "000333": "美的集团",
+        "002415": "海康威视",
+        "002594": "比亚迪",
+        "600276": "恒瑞医药",
+        "688981": "中芯国际",
+        "000651": "格力电器",
+        "300760": "迈瑞医疗",
+        "300274": "阳光电源",
+    }
+
+    def get_query_name(self, symbol: str) -> str:
+        symbol = normalize_symbol(symbol)
+
+        if symbol in self.ETF_KEYWORDS:
+            return self.ETF_KEYWORDS[symbol]
+
+        if symbol in self.STOCK_NAME_FALLBACK:
+            return self.STOCK_NAME_FALLBACK[symbol]
+
+        try:
+            import akshare as ak
+            info = ak.stock_individual_info_em(symbol=symbol)
+
+            if info is not None and not info.empty:
+                candidates = info.astype(str).values.flatten().tolist()
+
+                for item in candidates:
+                    item = str(item).strip()
+                    if len(item) >= 2 and not item.isdigit() and "A股" not in item and "人民币" not in item:
+                        return item
+
+        except Exception:
+            pass
+
+        return symbol
+
+    def fetch_google_news_rss(self, query: str, max_items: int = 8) -> pd.DataFrame:
+        import requests
+
+        q = urllib.parse.quote(f"{query} A股 股票 ETF")
+        url = f"https://news.google.com/rss/search?q={q}&hl=zh-CN&gl=CN&ceid=CN:zh-Hans"
+
+        headers = {
+            "User-Agent": (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) "
+                "Chrome/124.0 Safari/537.36"
+            )
+        }
+
+        response = requests.get(url, headers=headers, timeout=15)
+        response.raise_for_status()
+
+        root = ET.fromstring(response.content)
+
+        rows = []
+
+        for item in root.findall(".//item")[:max_items]:
+            title = item.findtext("title") or ""
+            link = item.findtext("link") or ""
+            pub_date = item.findtext("pubDate") or ""
+            source = ""
+
+            source_node = item.find("source")
+            if source_node is not None and source_node.text:
+                source = source_node.text
+
+            rows.append({
+                "title": html.unescape(title),
+                "source": html.unescape(source),
+                "published": pub_date,
+                "link": link,
+                "query": query,
+                "news_source": "Google News RSS",
+                "content": ""
+            })
+
+        return pd.DataFrame(rows)
+
+    def fetch_akshare_news(self, symbol: str, max_items: int = 8) -> pd.DataFrame:
+        try:
+            import akshare as ak
+
+            if not hasattr(ak, "stock_news_em"):
+                return pd.DataFrame()
+
+            df = ak.stock_news_em(symbol=normalize_symbol(symbol))
+
+            if df is None or df.empty:
+                return pd.DataFrame()
+
+            df = df.copy()
+
+            rename_map = {
+                "新闻标题": "title",
+                "标题": "title",
+                "发布时间": "published",
+                "时间": "published",
+                "文章来源": "source",
+                "来源": "source",
+                "新闻链接": "link",
+                "链接": "link",
+                "新闻内容": "content",
+                "内容": "content",
+            }
+
+            df = df.rename(columns={k: v for k, v in rename_map.items() if k in df.columns})
+
+            if "title" not in df.columns:
+                possible_cols = df.columns.tolist()
+                if possible_cols:
+                    df["title"] = df[possible_cols[0]].astype(str)
+                else:
+                    return pd.DataFrame()
+
+            for col in ["source", "published", "link", "content"]:
+                if col not in df.columns:
+                    df[col] = ""
+
+            df["query"] = normalize_symbol(symbol)
+            df["news_source"] = "AKShare stock_news_em"
+
+            return df[["title", "source", "published", "link", "query", "news_source", "content"]].head(max_items)
+
+        except Exception:
+            return pd.DataFrame()
+
+    def fetch_news(self, symbol: str, max_items: int = 10) -> pd.DataFrame:
+        symbol = normalize_symbol(symbol)
+        query_name = self.get_query_name(symbol)
+
+        frames = []
+
+        ak_news = self.fetch_akshare_news(symbol, max_items=max_items)
+        if not ak_news.empty:
+            frames.append(ak_news)
+
+        try:
+            rss_news = self.fetch_google_news_rss(query_name, max_items=max_items)
+            if not rss_news.empty:
+                frames.append(rss_news)
+        except Exception:
+            pass
+
+        if not frames:
+            return pd.DataFrame(columns=[
+                "title", "sentiment", "impact_score", "event_tags",
+                "source", "published", "news_source", "link"
+            ])
+
+        news = pd.concat(frames, axis=0, ignore_index=True)
+
+        news["title"] = news["title"].astype(str)
+        news = news.drop_duplicates(subset=["title"]).head(max_items).reset_index(drop=True)
+
+        scored = self.score_news(news)
+
+        return scored
+
+    def score_one_title(self, text: str) -> Tuple[str, float, str]:
+        text = str(text)
+
+        positive_hits = [kw for kw in self.POSITIVE_KEYWORDS if kw in text]
+        negative_hits = [kw for kw in self.NEGATIVE_KEYWORDS if kw in text]
+        macro_hits = [kw for kw in self.MACRO_RISK_KEYWORDS if kw in text]
+
+        score = 0.0
+
+        score += 0.25 * len(positive_hits)
+        score -= 0.30 * len(negative_hits)
+        score -= 0.12 * len(macro_hits)
+
+        score = float(np.clip(score, -1.0, 1.0))
+
+        if score > 0.12:
+            sentiment = "偏利好"
+        elif score < -0.12:
+            sentiment = "偏利空"
+        else:
+            sentiment = "中性"
+
+        tags = positive_hits + negative_hits + macro_hits
+
+        if not tags:
+            tags = ["无明显关键词"]
+
+        return sentiment, score, "、".join(tags[:6])
+
+    def score_news(self, news: pd.DataFrame) -> pd.DataFrame:
+        out = news.copy()
+
+        sentiments = []
+        scores = []
+        tags = []
+
+        for title in out["title"].astype(str).tolist():
+            sentiment, score, event_tags = self.score_one_title(title)
+            sentiments.append(sentiment)
+            scores.append(score)
+            tags.append(event_tags)
+
+        out["sentiment"] = sentiments
+        out["impact_score"] = scores
+        out["event_tags"] = tags
+
+        display_cols = [
+            "title", "sentiment", "impact_score", "event_tags",
+            "source", "published", "news_source", "link"
+        ]
+
+        for col in display_cols:
+            if col not in out.columns:
+                out[col] = ""
+
+        out = out[display_cols].copy()
+        out["impact_score"] = pd.to_numeric(out["impact_score"], errors="coerce").round(3)
+
+        return out
+
+    def aggregate_news_signal(self, news: pd.DataFrame) -> Dict[str, object]:
+        if news is None or news.empty:
+            return {
+                "news_score": 0.0,
+                "news_label": "暂无相关新闻",
+                "news_summary": "没有抓取到足够相关新闻，因此本次决策主要依赖技术面和持仓风险。",
+                "positive_count": 0,
+                "negative_count": 0,
+                "neutral_count": 0,
+            }
+
+        score = float(pd.to_numeric(news["impact_score"], errors="coerce").fillna(0.0).mean())
+        score = float(np.clip(score, -1.0, 1.0))
+
+        positive_count = int((news["sentiment"] == "偏利好").sum())
+        negative_count = int((news["sentiment"] == "偏利空").sum())
+        neutral_count = int((news["sentiment"] == "中性").sum())
+
+        if score > 0.12:
+            label = "新闻面偏利好"
+        elif score < -0.12:
+            label = "新闻面偏利空"
+        else:
+            label = "新闻面中性"
+
+        important = news.copy()
+        important["abs_score"] = pd.to_numeric(important["impact_score"], errors="coerce").abs()
+        important = important.sort_values("abs_score", ascending=False).head(3)
+
+        points = []
+
+        for _, row in important.iterrows():
+            points.append(f"{row['sentiment']}：{row['title']}")
+
+        summary = "；".join(points) if points else "相关新闻没有明显方向性。"
+
+        return {
+            "news_score": score,
+            "news_label": label,
+            "news_summary": summary,
+            "positive_count": positive_count,
+            "negative_count": negative_count,
+            "neutral_count": neutral_count,
+        }
+
+
+NEWS_AGENT = NewsAgent()
+
+
+# ============================================================
+# 6. DecisionAgent：合并技术面、新闻面和持仓
 # ============================================================
 
 class DecisionAgent:
@@ -756,7 +1090,6 @@ class DecisionAgent:
         )
 
         if asset_type == "ETF":
-            # ETF 通常更适合作底仓，轻微提高稳定性评分。
             raw_score += 3
 
         final_score = float(np.clip(raw_score, 0, 100))
@@ -772,12 +1105,17 @@ class DecisionAgent:
 
         return final_score, parts
 
-    def action_from_score(self, score: float, metrics: Dict[str, float], current_weight: float, asset_type: str, risk_preference: str) -> str:
+    def action_from_score(
+        self,
+        score: float,
+        metrics: Dict[str, float],
+        current_weight: float,
+        asset_type: str,
+        risk_preference: str
+    ) -> str:
         params = risk_preference_params(risk_preference)
 
-        ma_gap_60 = metrics.get("ma_gap_60", np.nan)
         rsi = metrics.get("rsi_14", np.nan)
-        dd_120 = metrics.get("drawdown_from_120_high", np.nan)
 
         if score >= params["score_buy"]:
             if not pd.isna(rsi) and rsi > 78:
@@ -885,7 +1223,7 @@ DECISION_AGENT = DecisionAgent()
 
 
 # ============================================================
-# 6. ReportAgent：图表
+# 7. ReportAgent：图表
 # ============================================================
 
 class ReportAgent:
@@ -933,7 +1271,7 @@ REPORT_AGENT = ReportAgent()
 
 
 # ============================================================
-# 7. 单资产分析
+# 8. 单资产分析：技术面 + 新闻面 + 持仓
 # ============================================================
 
 def analyze_one_asset(
@@ -942,25 +1280,47 @@ def analyze_one_asset(
     end_date: str,
     adjust_label: str,
     risk_preference: str,
-    current_weight: float = 0.0
-) -> Tuple[Dict, pd.DataFrame]:
+    current_weight: float = 0.0,
+    use_news: bool = True
+) -> Tuple[Dict, pd.DataFrame, pd.DataFrame]:
     symbol = normalize_symbol(symbol)
 
     raw_df = fetch_asset_daily(symbol, start_date, end_date, adjust_label)
     signal_df = SIGNAL_AGENT.add_signals(raw_df)
 
-    asset_type = signal_df["asset_type"].iloc[-1] if "asset_type" in signal_df.columns else ("ETF" if is_probable_etf(symbol) else "股票")
+    asset_type = (
+        signal_df["asset_type"].iloc[-1]
+        if "asset_type" in signal_df.columns
+        else ("ETF" if is_probable_etf(symbol) else "股票")
+    )
 
     metrics = SIGNAL_AGENT.latest_metrics(signal_df)
 
-    score, score_parts = DECISION_AGENT.score_asset(
+    technical_score, score_parts = DECISION_AGENT.score_asset(
         metrics=metrics,
         asset_type=asset_type,
         risk_preference=risk_preference
     )
 
+    news_df = pd.DataFrame()
+    news_signal = {
+        "news_score": 0.0,
+        "news_label": "未启用新闻分析",
+        "news_summary": "本次没有使用新闻分析。",
+        "positive_count": 0,
+        "negative_count": 0,
+        "neutral_count": 0,
+    }
+
+    if use_news:
+        news_df = NEWS_AGENT.fetch_news(symbol, max_items=10)
+        news_signal = NEWS_AGENT.aggregate_news_signal(news_df)
+
+    news_adjust = float(news_signal["news_score"]) * 10.0
+    final_score = float(np.clip(technical_score + news_adjust, 0, 100))
+
     action = DECISION_AGENT.action_from_score(
-        score=score,
+        score=final_score,
         metrics=metrics,
         current_weight=current_weight,
         asset_type=asset_type,
@@ -968,7 +1328,7 @@ def analyze_one_asset(
     )
 
     suggested_weight = DECISION_AGENT.suggested_weight(
-        score=score,
+        score=final_score,
         action=action,
         asset_type=asset_type,
         risk_preference=risk_preference
@@ -985,7 +1345,10 @@ def analyze_one_asset(
         "代码": symbol,
         "类型": asset_type,
         "当前价格": round(metrics.get("close", np.nan), 3),
-        "综合评分": round(score, 2),
+        "技术评分": round(technical_score, 2),
+        "新闻调整": round(news_adjust, 2),
+        "综合评分": round(final_score, 2),
+        "新闻结论": news_signal["news_label"],
         "建议动作": action,
         "当前仓位": safe_pct(current_weight),
         "建议仓位": safe_pct(suggested_weight),
@@ -998,19 +1361,23 @@ def analyze_one_asset(
         "距120日高点回撤": safe_pct(metrics.get("drawdown_from_120_high")),
         "参考止损位": round(stop_loss, 3) if not pd.isna(stop_loss) else np.nan,
         "突破观察价": round(observe_price, 3) if not pd.isna(observe_price) else np.nan,
-        "主要理由": reason,
-        "主要风险": risk,
+        "技术理由": reason,
+        "技术风险": risk,
+        "新闻要点": news_signal["news_summary"],
+        "利好新闻数": news_signal["positive_count"],
+        "利空新闻数": news_signal["negative_count"],
+        "中性新闻数": news_signal["neutral_count"],
         "趋势分": score_parts["trend_score"],
         "动量分": score_parts["momentum_score"],
         "风险分": score_parts["risk_score"],
         "量能分": score_parts["volume_score"],
     }
 
-    return row, signal_df
+    return row, signal_df, news_df
 
 
 # ============================================================
-# 8. 推荐池
+# 9. 推荐池
 # ============================================================
 
 RECOMMEND_POOLS = {
@@ -1048,13 +1415,14 @@ def run_recommendation_pool(
 
     for symbol in symbols:
         try:
-            row, _ = analyze_one_asset(
+            row, _, _ = analyze_one_asset(
                 symbol=symbol,
                 start_date=start_date,
                 end_date=end_date,
                 adjust_label=adjust_label,
                 risk_preference=risk_preference,
-                current_weight=0.0
+                current_weight=0.0,
+                use_news=False
             )
 
             rows.append(row)
@@ -1086,8 +1454,8 @@ def run_recommendation_pool(
         "建议仓位",
         "近20日涨跌",
         "RSI",
-        "主要理由",
-        "主要风险"
+        "技术理由",
+        "技术风险"
     ]
 
     df_display = df[left_cols].copy()
@@ -1103,7 +1471,7 @@ def run_recommendation_pool(
 
 
 # ============================================================
-# 9. 主分析区：多股票/ETF + 持仓调整
+# 10. 主分析区：多股票/ETF + 持仓 + 新闻
 # ============================================================
 
 def run_portfolio_assistant(
@@ -1113,7 +1481,8 @@ def run_portfolio_assistant(
     risk_preference: str,
     start_date: str,
     end_date: str,
-    adjust_label: str
+    adjust_label: str,
+    use_news: bool
 ):
     try:
         symbols = parse_symbol_text(symbols_text)
@@ -1128,23 +1497,26 @@ def run_portfolio_assistant(
 
         rows = []
         detail_data = {}
+        news_data = {}
         errors = []
 
         for symbol in symbols:
             try:
                 current_weight = holdings.get(symbol, 0.0)
 
-                row, df = analyze_one_asset(
+                row, df, news_df = analyze_one_asset(
                     symbol=symbol,
                     start_date=start_date,
                     end_date=end_date,
                     adjust_label=adjust_label,
                     risk_preference=risk_preference,
-                    current_weight=current_weight
+                    current_weight=current_weight,
+                    use_news=use_news
                 )
 
                 rows.append(row)
                 detail_data[symbol] = df
+                news_data[symbol] = news_df
 
             except Exception as e:
                 errors.append({
@@ -1170,12 +1542,11 @@ def run_portfolio_assistant(
 
         total_suggested_weight = sum(suggested_weights)
 
-        buy_list = decision_df[decision_df["建议动作"].str.contains("买入|继续持有|持有", regex=True, na=False)]["代码"].tolist()
+        positive_list = decision_df[decision_df["建议动作"].str.contains("买入|继续持有|持有", regex=True, na=False)]["代码"].tolist()
         reduce_list = decision_df[decision_df["建议动作"].str.contains("减仓|卖出|回避", regex=True, na=False)]["代码"].tolist()
         watch_list = decision_df[decision_df["建议动作"].str.contains("观察|暂不", regex=True, na=False)]["代码"].tolist()
 
         overall_lines = []
-
         overall_lines.append("## 总体结论")
 
         if total_suggested_weight > total_current_weight + 0.05:
@@ -1185,14 +1556,21 @@ def run_portfolio_assistant(
         else:
             overall_lines.append("当前系统建议仓位与现有仓位接近，整体以持有和观察为主。")
 
-        if buy_list:
-            overall_lines.append(f"偏正面标的：{', '.join(buy_list)}。")
+        if positive_list:
+            overall_lines.append(f"偏正面标的：{', '.join(positive_list)}。")
 
         if reduce_list:
             overall_lines.append(f"需要控制风险的标的：{', '.join(reduce_list)}。")
 
         if watch_list:
             overall_lines.append(f"建议继续观察的标的：{', '.join(watch_list)}。")
+
+        if use_news:
+            news_positive = int(pd.to_numeric(decision_df["利好新闻数"], errors="coerce").fillna(0).sum())
+            news_negative = int(pd.to_numeric(decision_df["利空新闻数"], errors="coerce").fillna(0).sum())
+            overall_lines.append("")
+            overall_lines.append("## 新闻面提示")
+            overall_lines.append(f"本次合计识别到偏利好新闻 {news_positive} 条，偏利空新闻 {news_negative} 条。新闻只作为辅助调整，不直接决定买卖。")
 
         overall_lines.append("")
         overall_lines.append("## 操作原则")
@@ -1213,7 +1591,10 @@ def run_portfolio_assistant(
         portfolio_cols = [
             "代码",
             "类型",
+            "技术评分",
+            "新闻调整",
             "综合评分",
+            "新闻结论",
             "建议动作",
             "当前仓位",
             "建议仓位",
@@ -1226,8 +1607,9 @@ def run_portfolio_assistant(
             "距120日高点回撤",
             "参考止损位",
             "突破观察价",
-            "主要理由",
-            "主要风险",
+            "技术理由",
+            "技术风险",
+            "新闻要点",
         ]
 
         decision_display = decision_df[portfolio_cols].copy()
@@ -1241,19 +1623,21 @@ def run_portfolio_assistant(
             focus_symbol = decision_df.iloc[0]["代码"]
 
         focus_df = detail_data[focus_symbol]
+        focus_news = news_data.get(focus_symbol, pd.DataFrame())
 
         price_fig = REPORT_AGENT.plot_price(focus_df, focus_symbol)
         score_fig = REPORT_AGENT.plot_score_bar(decision_df)
 
         csv_path = save_csv(decision_df)
 
-        return summary_md, decision_display, price_fig, score_fig, csv_path
+        return summary_md, decision_display, focus_news, price_fig, score_fig, csv_path
 
     except Exception as e:
         print(traceback.format_exc())
 
         return (
             f"分析失败：{str(e)}",
+            pd.DataFrame(),
             pd.DataFrame(),
             None,
             None,
@@ -1262,7 +1646,7 @@ def run_portfolio_assistant(
 
 
 # ============================================================
-# 10. Gradio 页面
+# 11. Gradio 页面
 # ============================================================
 
 with gr.Blocks(title="A股/ETF 智能持仓助手") as demo:
@@ -1270,7 +1654,7 @@ with gr.Blocks(title="A股/ETF 智能持仓助手") as demo:
     gr.Markdown(
         """
         给非技术用户使用的股票和 ETF 辅助决策工具。  
-        输入关注代码和当前持仓，系统输出：买入、持有、观察、减仓、卖出，以及仓位调整建议。  
+        输入关注代码和当前持仓，系统结合历史走势、技术信号、仓位风险和相关新闻要点，输出：买入、持有、观察、减仓、卖出，以及仓位调整建议。  
         输出仅用于辅助研究，不构成投资建议。
         """
     )
@@ -1340,7 +1724,7 @@ with gr.Blocks(title="A股/ETF 智能持仓助手") as demo:
                 )
 
             with gr.Column(scale=3):
-                gr.Markdown("## 右侧：自选股票/ETF与持仓分析")
+                gr.Markdown("## 右侧：自选股票/ETF、持仓与新闻分析")
 
                 symbols_text = gr.Textbox(
                     label="输入你关注的股票/ETF代码",
@@ -1385,10 +1769,16 @@ with gr.Blocks(title="A股/ETF 智能持仓助手") as demo:
                         value="前复权"
                     )
 
+                use_news = gr.Checkbox(
+                    label="结合相关新闻要点",
+                    value=True
+                )
+
                 analyze_button = gr.Button("一键分析")
 
                 overall_summary = gr.Markdown(label="总体结论")
                 decision_table = gr.Dataframe(label="每只股票/ETF决策表")
+                news_table = gr.Dataframe(label="重点标的相关新闻要点")
                 focus_price_plot = gr.Plot(label="重点标的走势图")
                 portfolio_score_plot = gr.Plot(label="组合评分图")
                 decision_file = gr.File(label="下载分析结果 CSV")
@@ -1402,11 +1792,13 @@ with gr.Blocks(title="A股/ETF 智能持仓助手") as demo:
                         main_risk,
                         main_start_date,
                         main_end_date,
-                        main_adjust
+                        main_adjust,
+                        use_news
                     ],
                     outputs=[
                         overall_summary,
                         decision_table,
+                        news_table,
                         focus_price_plot,
                         portfolio_score_plot,
                         decision_file
@@ -1474,21 +1866,28 @@ with gr.Blocks(title="A股/ETF 智能持仓助手") as demo:
             1. 左侧可以刷新推荐池，查看系统当前认为值得关注的候选股票或 ETF。
             2. 右侧输入你已经关注的股票/ETF代码。
             3. 当前持仓不是必须填，但填了以后系统可以给出仓位调整建议。
-            4. 点击“一键分析”后，查看总体结论和每个标的的操作建议。
+            4. 勾选“结合相关新闻要点”后，系统会尝试抓取相关新闻标题，并将新闻面作为辅助调整。
+            5. 点击“一键分析”后，查看总体结论、每个标的的操作建议和相关新闻要点。
 
             ## 建议动作含义
 
-            - 谨慎买入：信号较好，但仍建议分批。
+            - 谨慎买入：技术面和风险较合适，但仍建议分批。
             - 继续持有：已有仓位可以继续观察。
             - 持有，不追高：趋势好但短期偏热，不建议继续追。
             - 观察：信号一般，暂时不急着操作。
             - 减仓观察：风险或趋势已经变弱。
             - 风险卖出：趋势较差且风险较高。
 
+            ## 新闻分析说明
+
+            新闻模块不会直接决定买卖。  
+            它只会根据标题中的利好、利空、监管、业绩、资金流等关键词，对技术评分做有限调整。  
+            新闻调整范围约为 -10 到 +10 分，避免单条新闻标题造成过度决策。
+
             ## 风险提示
 
             本系统不是自动交易系统，也不是投资顾问。  
-            它只能根据历史行情、趋势、波动率、成交量、RSI 和回撤等指标提供辅助判断。  
+            它只能根据历史行情、趋势、波动率、成交量、RSI、回撤和新闻标题要点提供辅助判断。  
             任何买卖决策仍需要结合基本面、市场环境、个人风险承受能力和资金安排。
             """
         )
