@@ -1,5 +1,5 @@
-gradio
 pandas
 numpy
 matplotlib
-akshare==1.15.78
+requests
+akshare==1.18.64
