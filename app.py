@@ -52,6 +52,15 @@ NEWS_LLM_API_KEY = os.getenv("ASHARE_NEWS_LLM_API_KEY") or os.getenv("OPENAI_API
 NEWS_LLM_URL = os.getenv("ASHARE_NEWS_LLM_URL", "https://api.openai.com/v1/chat/completions")
 NEWS_LLM_MODEL = os.getenv("ASHARE_NEWS_LLM_MODEL", "gpt-4o-mini")
 NEWS_LLM_TIMEOUT_SECONDS = max(3.0, env_float("ASHARE_NEWS_LLM_TIMEOUT_SECONDS", 8.0))
+TOP_STOCKS_API_URL = os.getenv(
+    "ASHARE_TOP_STOCKS_API_URL",
+    "https://hujka-a-share-top-stocks-api.hf.space/api/top_stocks",
+)
+TOP_STOCKS_API_TIMEOUT_SECONDS = max(3.0, env_float("ASHARE_TOP_STOCKS_API_TIMEOUT_SECONDS", 10.0))
+FREE_CHAT_MODEL = os.getenv("ASHARE_FREE_CHAT_MODEL", "Qwen/Qwen2.5-0.5B-Instruct")
+HF_TOKEN = os.getenv("HF_TOKEN", "")
+ENABLE_HF_FREE_CHAT = os.getenv("ASHARE_ENABLE_HF_FREE_CHAT", "0").lower() in {"1", "true", "yes"}
+HF_CHAT_TIMEOUT_SECONDS = max(3.0, env_float("ASHARE_HF_CHAT_TIMEOUT_SECONDS", 12.0))
 
 
 def china_now() -> datetime:
@@ -2018,22 +2027,135 @@ def analyze_assets_concurrently(
 
 RECOMMEND_POOLS = {
     "稳健蓝筹": [
-        "600519", "600036", "601318", "000333", "000651", "600276"
+        "600519", "600036", "601318", "000333", "000651", "600276",
+        "601398", "601166", "600900", "600309", "600887", "601668"
     ],
     "成长股": [
-        "300750", "002415", "002594", "300760", "300274", "688981"
+        "300750", "002415", "002594", "300760", "300274", "688981",
+        "300124", "002230", "688111", "300014", "688012", "002371"
     ],
     "宽基ETF": [
-        "510300", "510500", "159915", "588000", "512100"
+        "510300", "510500", "159915", "588000", "512100",
+        "510050", "159919", "159922", "560010", "563300", "510180", "512000"
     ],
     "红利/低波ETF": [
-        "510880", "515180", "512890", "560020"
+        "510880", "515180", "512890", "560020", "159905",
+        "515080", "515300", "563020", "561580", "159999", "159967"
+    ],
+    "实时强势股/RPS": [],
+    "实时强势板块混合": [],
+    "本地+实时混合": [
+        "600519", "600036", "000333", "300750", "002415",
+        "510300", "510500", "159915", "588000", "510880"
     ],
     "混合候选": [
         "600519", "600036", "000333", "300750", "002415",
-        "510300", "510500", "159915", "588000"
+        "002594", "600276", "688981", "510300", "510500",
+        "159915", "588000", "512100", "510880", "515180"
     ],
 }
+
+
+def fetch_realtime_top_stock_candidates(
+    top_n: int,
+    lookback_days: int = 20
+) -> Tuple[List[str], Dict[str, Dict[str, object]], str]:
+    import requests
+
+    target_count = max(int(top_n), 10)
+    top_sector_count = min(10, max(5, (target_count + 2) // 3))
+    top_stock_count = min(8, max(5, target_count // max(top_sector_count, 1) + 2))
+
+    response = requests.get(
+        TOP_STOCKS_API_URL,
+        params={
+            "lookback_days": lookback_days,
+            "top_sector_count": top_sector_count,
+            "top_stock_count": top_stock_count,
+        },
+        timeout=TOP_STOCKS_API_TIMEOUT_SECONDS,
+    )
+    response.raise_for_status()
+    payload = response.json()
+
+    symbols = []
+    metadata = {}
+
+    for sector in payload.get("sectors", []):
+        sector_name = sector.get("sector_name", "")
+        sector_rank = sector.get("rank", "")
+        sector_return = sector.get("sector_20d_return", "")
+
+        for stock in sector.get("stocks", []):
+            try:
+                symbol = normalize_symbol(stock.get("stock_code", ""))
+            except Exception:
+                continue
+
+            if symbol in metadata:
+                continue
+
+            symbols.append(symbol)
+            metadata[symbol] = {
+                "推荐来源": "实时强势股/RPS",
+                "所属板块": sector_name,
+                "板块排名": sector_rank,
+                "板块20日涨幅": sector_return,
+                "接口20日涨幅": stock.get("stock_20d_return", ""),
+                "接口排名": stock.get("rank", ""),
+            }
+
+    return symbols[: max(target_count * 2, target_count)], metadata, payload.get("generated_at", "")
+
+
+def resolve_recommendation_symbols(
+    pool_name: str,
+    top_n: int
+) -> Tuple[List[str], Dict[str, Dict[str, object]], str]:
+    metadata = {}
+    notes = []
+    local_symbols = RECOMMEND_POOLS.get(pool_name, RECOMMEND_POOLS["混合候选"])
+
+    if pool_name in {"实时强势股/RPS", "实时强势板块混合", "本地+实时混合"}:
+        try:
+            realtime_symbols, realtime_metadata, generated_at = fetch_realtime_top_stock_candidates(top_n)
+            metadata.update(realtime_metadata)
+
+            if generated_at:
+                notes.append(f"实时强势股接口时间：{generated_at}")
+
+            if pool_name == "实时强势股/RPS":
+                return realtime_symbols, metadata, "；".join(notes)
+
+            if pool_name == "实时强势板块混合":
+                return realtime_symbols[: max(int(top_n) * 2, 12)], metadata, "；".join(notes)
+
+            local_symbols = list(local_symbols) + realtime_symbols
+
+        except Exception as e:
+            notes.append(f"实时强势股接口暂不可用，已使用本地候选：{type(e).__name__}: {str(e)[:80]}")
+
+    symbols = []
+
+    for symbol in local_symbols:
+        try:
+            normalized = normalize_symbol(symbol)
+        except Exception:
+            continue
+
+        if normalized not in symbols:
+            symbols.append(normalized)
+
+        metadata.setdefault(normalized, {
+            "推荐来源": "本地候选池",
+            "所属板块": "",
+            "板块排名": "",
+            "板块20日涨幅": "",
+            "接口20日涨幅": "",
+            "接口排名": "",
+        })
+
+    return symbols, metadata, "；".join(notes)
 
 
 def run_recommendation_pool(
@@ -2044,7 +2166,7 @@ def run_recommendation_pool(
     adjust_label: str,
     top_n: int
 ):
-    symbols = RECOMMEND_POOLS.get(pool_name, RECOMMEND_POOLS["混合候选"])
+    symbols, recommend_metadata, source_note = resolve_recommendation_symbols(pool_name, int(top_n))
     rows, _, _, errors = analyze_assets_concurrently(
         symbols=symbols,
         start_date=start_date,
@@ -2056,13 +2178,34 @@ def run_recommendation_pool(
     )
 
     if not rows:
+        error_df = pd.DataFrame(errors)
         return (
-            pd.DataFrame(errors),
+            error_df,
             "推荐池读取失败。可能是 AKShare 数据源暂时不稳定，或候选池中部分代码接口不可用。",
-            None
+            None,
+            error_df
         )
 
     df = pd.DataFrame(rows)
+
+    for key, default in [
+        ("推荐来源", "本地候选池"),
+        ("所属板块", ""),
+        ("板块排名", ""),
+        ("板块20日涨幅", ""),
+        ("接口20日涨幅", ""),
+        ("接口排名", ""),
+    ]:
+        if key not in df.columns:
+            df[key] = default
+
+    for idx, row in df.iterrows():
+        symbol = row.get("代码")
+        meta = recommend_metadata.get(symbol, {})
+
+        for key, value in meta.items():
+            df.at[idx, key] = value
+
     df["综合评分"] = pd.to_numeric(df["综合评分"], errors="coerce")
 
     df = df.sort_values("综合评分", ascending=False).head(int(top_n))
@@ -2075,6 +2218,9 @@ def run_recommendation_pool(
         "综合评分",
         "建议动作",
         "建议仓位",
+        "推荐来源",
+        "所属板块",
+        "接口20日涨幅",
         "近20日涨跌",
         "RSI",
         "技术理由",
@@ -2085,13 +2231,160 @@ def run_recommendation_pool(
 
     summary = (
         f"推荐池：{pool_name}。风险偏好：{risk_preference}。"
-        f"本次成功分析 {len(rows)} 个候选标的，展示前 {len(df_display)} 个。"
+        f"候选池共 {len(symbols)} 个，本次成功分析 {len(rows)} 个，展示前 {len(df_display)} 个。"
         f"行情会自动采用所选结束日前可获取的最近交易日。"
     )
 
+    if source_note:
+        summary += f" {source_note}。"
+
+    if len(df_display) < int(top_n):
+        summary += f" 可用成功结果少于 {int(top_n)} 个，因此只展示 {len(df_display)} 个。"
+
     fig = REPORT_AGENT.plot_score_bar(df)
 
-    return df_display, summary, fig
+    return df_display, summary, fig, df_display
+
+
+def recommendation_context_text(recommend_df) -> str:
+    if recommend_df is None:
+        return "当前还没有推荐结果。"
+
+    if isinstance(recommend_df, list):
+        recommend_df = pd.DataFrame(recommend_df)
+
+    if not isinstance(recommend_df, pd.DataFrame) or recommend_df.empty:
+        return "当前还没有推荐结果。"
+
+    cols = [
+        "代码", "类型", "综合评分", "建议动作", "推荐来源", "所属板块",
+        "接口20日涨幅", "近20日涨跌", "RSI", "技术理由", "技术风险"
+    ]
+    existing_cols = [col for col in cols if col in recommend_df.columns]
+
+    lines = []
+    for _, row in recommend_df[existing_cols].head(10).iterrows():
+        parts = []
+        for col in existing_cols:
+            value = str(row.get(col, "")).strip()
+            if value and value != "nan":
+                parts.append(f"{col}={value}")
+        lines.append("；".join(parts))
+
+    return "\n".join(lines) if lines else "当前推荐结果缺少可读字段。"
+
+
+def rule_based_recommendation_chat(message: str, recommend_df) -> str:
+    context = recommendation_context_text(recommend_df)
+
+    if context.startswith("当前还没有"):
+        return "请先点击左侧“刷新推荐”，我就能基于推荐表帮你解释排序、风险和候选差异。"
+
+    if isinstance(recommend_df, list):
+        df = pd.DataFrame(recommend_df)
+    else:
+        df = recommend_df.copy() if isinstance(recommend_df, pd.DataFrame) else pd.DataFrame()
+
+    if df.empty:
+        return "当前推荐表为空。请先刷新推荐。"
+
+    text = str(message or "")
+    if "综合评分" in df.columns:
+        df["综合评分"] = pd.to_numeric(df["综合评分"], errors="coerce")
+    else:
+        df["综合评分"] = np.nan
+    top_df = df.sort_values("综合评分", ascending=False).head(3)
+
+    if any(keyword in text for keyword in ["风险", "回撤", "危险", "避开", "谨慎"]):
+        risk_cols = [col for col in ["代码", "建议动作", "技术风险", "RSI", "近20日涨跌"] if col in df.columns]
+        if "建议动作" in df.columns:
+            risky = df[
+                df["建议动作"].astype(str).str.contains("减仓|卖出|观察|不追高|回避", regex=True, na=False)
+            ]
+        else:
+            risky = pd.DataFrame()
+
+        if risky.empty:
+            risky = df.tail(min(3, len(df)))
+
+        return "我会先看这些风险点：\n" + risky[risk_cols].head(5).to_string(index=False)
+
+    if any(keyword in text for keyword in ["为什么", "原因", "解释", "逻辑"]):
+        cols = [col for col in ["代码", "综合评分", "建议动作", "技术理由", "技术风险", "所属板块"] if col in df.columns]
+        return "当前排序主要由技术评分、趋势、波动和仓位建议综合决定。前几项是：\n" + top_df[cols].to_string(index=False)
+
+    if any(keyword in text for keyword in ["哪个", "推荐", "买", "关注", "前几"]):
+        cols = [col for col in ["代码", "综合评分", "建议动作", "推荐来源", "所属板块", "技术理由"] if col in df.columns]
+        return "从当前推荐表看，优先关注这些，但仍建议分批和二次核验：\n" + top_df[cols].to_string(index=False)
+
+    return (
+        "我可以基于左侧推荐表做解释。当前前几项是：\n"
+        + context
+        + "\n\n你可以问：为什么排第一、哪些风险最大、ETF和股票怎么搭配。"
+    )
+
+
+def call_free_hf_chat_model(message: str, recommend_df) -> Optional[str]:
+    if not ENABLE_HF_FREE_CHAT or not HF_TOKEN:
+        return None
+
+    import requests
+
+    context = recommendation_context_text(recommend_df)
+    prompt = (
+        "你是A股辅助研究助手，只能基于用户给出的推荐表上下文回答。"
+        "不要编造实时数据，不要给确定性投资建议。回答要简短、中文。\n\n"
+        f"推荐表上下文：\n{context}\n\n用户问题：{message}\n\n回答："
+    )
+    model_path = urllib.parse.quote(FREE_CHAT_MODEL, safe="")
+    url = f"https://api-inference.huggingface.co/models/{model_path}"
+
+    try:
+        response = requests.post(
+            url,
+            headers={"Authorization": f"Bearer {HF_TOKEN}"},
+            json={
+                "inputs": prompt,
+                "parameters": {
+                    "max_new_tokens": 220,
+                    "temperature": 0.3,
+                    "return_full_text": False,
+                },
+            },
+            timeout=HF_CHAT_TIMEOUT_SECONDS,
+        )
+        response.raise_for_status()
+        data = response.json()
+
+        if isinstance(data, list) and data:
+            return str(data[0].get("generated_text", "")).strip() or None
+
+        if isinstance(data, dict):
+            return str(data.get("generated_text", "")).strip() or None
+
+    except Exception:
+        return None
+
+    return None
+
+
+def recommendation_chat(message: str, history, recommend_df):
+    message = str(message or "").strip()
+    history = history or []
+
+    if not message:
+        return history, ""
+
+    answer = call_free_hf_chat_model(message, recommend_df)
+
+    if not answer:
+        answer = rule_based_recommendation_chat(message, recommend_df)
+
+    history = list(history)
+    history.append({"role": "user", "content": message})
+    history.append({"role": "assistant", "content": answer})
+
+    return history, ""
 
 
 # ============================================================
@@ -2318,8 +2611,9 @@ with gr.Blocks(title="A股/ETF 智能持仓助手") as demo:
                 refresh_button = gr.Button("刷新推荐")
 
                 recommend_summary = gr.Markdown(label="推荐说明")
-                recommend_table = gr.Dataframe(label="候选推荐")
+                recommend_table = gr.Dataframe(label="候选推荐", height=360)
                 recommend_plot = gr.Plot(label="推荐评分")
+                recommend_state = gr.State(pd.DataFrame())
 
                 refresh_button.click(
                     fn=run_recommendation_pool,
@@ -2334,7 +2628,47 @@ with gr.Blocks(title="A股/ETF 智能持仓助手") as demo:
                     outputs=[
                         recommend_table,
                         recommend_summary,
-                        recommend_plot
+                        recommend_plot,
+                        recommend_state
+                    ]
+                )
+
+                gr.Markdown("## 推荐解读")
+                recommend_chatbot = gr.Chatbot(
+                    label="免费解读助手",
+                    type="messages",
+                    height=240
+                )
+                recommend_chat_input = gr.Textbox(
+                    label="问问当前推荐结果",
+                    lines=2,
+                    placeholder="例如：为什么排第一？哪些风险最大？ETF和股票怎么搭配？"
+                )
+                recommend_chat_button = gr.Button("发送")
+
+                recommend_chat_button.click(
+                    fn=recommendation_chat,
+                    inputs=[
+                        recommend_chat_input,
+                        recommend_chatbot,
+                        recommend_state
+                    ],
+                    outputs=[
+                        recommend_chatbot,
+                        recommend_chat_input
+                    ]
+                )
+
+                recommend_chat_input.submit(
+                    fn=recommendation_chat,
+                    inputs=[
+                        recommend_chat_input,
+                        recommend_chatbot,
+                        recommend_state
+                    ],
+                    outputs=[
+                        recommend_chatbot,
+                        recommend_chat_input
                     ]
                 )
 
