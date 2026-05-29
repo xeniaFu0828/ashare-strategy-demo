@@ -45,9 +45,9 @@ def env_float(name: str, default: float) -> float:
 MAX_ANALYSIS_WORKERS = max(1, env_int("ASHARE_MAX_WORKERS", 4))
 CACHE_TTL_SECONDS = max(0, env_int("ASHARE_CACHE_TTL_SECONDS", 6 * 60 * 60))
 CACHE_DIR = Path(os.getenv("ASHARE_CACHE_DIR", "/tmp/ashare_strategy_cache"))
-NEWS_TIMEOUT_SECONDS = max(2.0, env_float("ASHARE_NEWS_TIMEOUT_SECONDS", 4.0))
-NEWS_LOOKBACK_DAYS = max(1, env_int("ASHARE_NEWS_LOOKBACK_DAYS", 7))
-NEWS_MAX_ITEMS = max(3, env_int("ASHARE_NEWS_MAX_ITEMS", 6))
+NEWS_TIMEOUT_SECONDS = max(2.0, env_float("ASHARE_NEWS_TIMEOUT_SECONDS", 6.0))
+NEWS_LOOKBACK_DAYS = max(1, env_int("ASHARE_NEWS_LOOKBACK_DAYS", 14))
+NEWS_MAX_ITEMS = max(3, env_int("ASHARE_NEWS_MAX_ITEMS", 8))
 DEFAULT_LOOKBACK_DAYS = max(1, env_int("ASHARE_DEFAULT_LOOKBACK_DAYS", 100))
 INDICATOR_WARMUP_DAYS = max(180, env_int("ASHARE_INDICATOR_WARMUP_DAYS", 320))
 NEWS_LLM_API_KEY = os.getenv("ASHARE_NEWS_LLM_API_KEY") or os.getenv("OPENAI_API_KEY", "")
@@ -60,6 +60,7 @@ TOP_STOCKS_API_URL = os.getenv(
 )
 TOP_STOCKS_API_TIMEOUT_SECONDS = max(3.0, env_float("ASHARE_TOP_STOCKS_API_TIMEOUT_SECONDS", 10.0))
 FREE_CHAT_MODEL = os.getenv("ASHARE_FREE_CHAT_MODEL", "Qwen/Qwen2.5-3B-Instruct")
+NEWS_HF_MODEL = os.getenv("ASHARE_NEWS_HF_MODEL", FREE_CHAT_MODEL)
 FREE_CHAT_MODEL_FALLBACKS = [
     m.strip()
     for m in os.getenv(
@@ -113,7 +114,7 @@ def default_start_date_text() -> str:
 
 
 def news_analysis_date_range(end_date: Optional[str] = None) -> Tuple[str, str]:
-    """新闻只分析近 N 天（默认 7 天），与行情回看区间分离。"""
+    """新闻只分析近 N 天（默认 14 天），与行情回看区间分离。"""
     end_text = clamp_future_end_date(end_date or default_end_date_text())
     end = pd.to_datetime(normalize_date(end_text), format="%Y%m%d")
     start = end - pd.Timedelta(days=NEWS_LOOKBACK_DAYS)
@@ -1094,9 +1095,9 @@ class NewsAgent:
     新闻 Agent。
 
     逻辑：
-    1. 仅新浪财经个股资讯（HTML 抓取，速度优先）；
-    2. 只保留近一周新闻（默认 7 天，可用环境变量调整）；
-    3. 默认关键词规则打分（不调用付费 LLM）；
+    1. 东方财富个股新闻（AKShare）+ 新浪财经个股页（HTML，最多 2 页）；
+    2. 只保留近两周新闻（默认 14 天）；
+    3. 仅用 LLM 批量打分（OpenAI 兼容 API 或 Hugging Face Router），不使用关键词规则；
     4. 新闻最多调整综合分 ±10，避免新闻标题噪声过度影响决策。
     """
 
@@ -1122,7 +1123,7 @@ class NewsAgent:
         "信用风险", "系统性风险"
     ]
 
-    SINA_NEWS_MAX_PAGES = 1
+    SINA_NEWS_MAX_PAGES = 2
 
     GLOBAL_NEWS_SOURCES = [
         ("stock_info_global_cls", "财联社", "财联社电报"),
@@ -1441,30 +1442,50 @@ class NewsAgent:
         max_items: int = NEWS_MAX_ITEMS,
         start_date: Optional[str] = None,
         end_date: Optional[str] = None,
-        use_llm: bool = False,
+        use_llm: bool = True,
     ) -> pd.DataFrame:
         symbol = normalize_symbol(symbol)
         query_name = self.get_query_name(symbol)
 
         news_start, news_end = news_analysis_date_range(end_date)
+        per_source_limit = max(4, max_items)
+
+        frames = []
+
+        em_news = self.fetch_akshare_news(
+            symbol,
+            max_items=per_source_limit,
+            start_date=news_start,
+            end_date=news_end,
+        )
+        if not em_news.empty:
+            frames.append(em_news)
 
         try:
-            news = self.fetch_sina_news(
+            sina_news = self.fetch_sina_news(
                 symbol,
-                max_items=max_items,
+                max_items=per_source_limit,
                 start_date=news_start,
                 end_date=news_end,
             )
+            if not sina_news.empty:
+                frames.append(sina_news)
         except Exception:
-            news = pd.DataFrame()
+            pass
 
-        if news.empty:
+        if not frames:
             return pd.DataFrame(columns=[
                 "title", "sentiment", "impact_score", "event_tags",
                 "source", "published", "news_source", "link"
             ])
 
+        news = pd.concat(frames, axis=0, ignore_index=True)
         news["title"] = news["title"].astype(str)
+        news["link"] = news["link"].astype(str)
+        news["title_key"] = news["title"].str.replace(r"\s+", "", regex=True).str.slice(0, 80)
+        news = news.drop_duplicates(subset=["title_key"], keep="first")
+        news = news.drop(columns=["title_key"])
+        news = self.filter_news_by_date(news, news_start, news_end)
         news = news.head(max_items).reset_index(drop=True)
 
         return self.score_news(
@@ -1530,24 +1551,21 @@ class NewsAgent:
 
         return out
 
-    def llm_available(self) -> bool:
+    def news_llm_api_available(self) -> bool:
         return bool(NEWS_LLM_API_KEY and NEWS_LLM_URL and NEWS_LLM_MODEL)
 
-    def score_news_with_llm(
+    def news_llm_available(self) -> bool:
+        return self.news_llm_api_available() or hf_free_chat_enabled()
+
+    def _build_news_llm_prompt(
         self,
         news: pd.DataFrame,
         symbol: str,
         query_name: str,
         start_date: Optional[str],
-        end_date: Optional[str]
-    ) -> Optional[pd.DataFrame]:
-        if not self.llm_available() or news is None or news.empty:
-            return None
-
-        import requests
-
+        end_date: Optional[str],
+    ) -> Tuple[str, str]:
         items = []
-
         for idx, row in news.reset_index(drop=True).iterrows():
             items.append({
                 "index": int(idx),
@@ -1583,34 +1601,9 @@ class NewsAgent:
             ),
             "新闻": items,
         }
+        return system_prompt, json.dumps(user_prompt, ensure_ascii=False)
 
-        try:
-            response = requests.post(
-                NEWS_LLM_URL,
-                headers={
-                    "Authorization": f"Bearer {NEWS_LLM_API_KEY}",
-                    "Content-Type": "application/json",
-                },
-                json={
-                    "model": NEWS_LLM_MODEL,
-                    "temperature": 0,
-                    "messages": [
-                        {"role": "system", "content": system_prompt},
-                        {
-                            "role": "user",
-                            "content": json.dumps(user_prompt, ensure_ascii=False),
-                        },
-                    ],
-                },
-                timeout=NEWS_LLM_TIMEOUT_SECONDS,
-            )
-            response.raise_for_status()
-            data = response.json()
-            content = data["choices"][0]["message"]["content"]
-            parsed = self.parse_llm_json(content)
-        except Exception:
-            return None
-
+    def _apply_llm_news_scores(self, news: pd.DataFrame, parsed: object) -> Optional[pd.DataFrame]:
         if not isinstance(parsed, list):
             return None
 
@@ -1620,7 +1613,6 @@ class NewsAgent:
         for item in parsed:
             if not isinstance(item, dict) or "index" not in item:
                 continue
-
             try:
                 result_by_index[int(item["index"])] = item
             except Exception:
@@ -1638,14 +1630,11 @@ class NewsAgent:
         for idx, row in out.iterrows():
             item = result_by_index.get(int(idx), {})
             sentiment = str(item.get("sentiment", "中性")).strip()
-
             if sentiment not in {"偏利好", "偏利空", "中性"}:
                 sentiment = "中性"
 
-            relevance = safe_float(item.get("relevance_score"), 0.0)
-            relevance = float(np.clip(relevance, 0.0, 1.0))
-            score = safe_float(item.get("impact_score"), 0.0)
-            score = float(np.clip(score, -1.0, 1.0))
+            relevance = float(np.clip(safe_float(item.get("relevance_score"), 0.0), 0.0, 1.0))
+            score = float(np.clip(safe_float(item.get("impact_score"), 0.0), -1.0, 1.0))
 
             if relevance < 0.25:
                 sentiment = "中性"
@@ -1670,7 +1659,104 @@ class NewsAgent:
         out["event_tags"] = tags
         out["reason"] = reasons
         out["relevance_score"] = relevance_scores
+        return out
 
+    def score_news_with_llm(
+        self,
+        news: pd.DataFrame,
+        symbol: str,
+        query_name: str,
+        start_date: Optional[str],
+        end_date: Optional[str]
+    ) -> Optional[pd.DataFrame]:
+        if not self.news_llm_api_available() or news is None or news.empty:
+            return None
+
+        import requests
+
+        system_prompt, user_content = self._build_news_llm_prompt(
+            news, symbol, query_name, start_date, end_date
+        )
+
+        try:
+            response = requests.post(
+                NEWS_LLM_URL,
+                headers={
+                    "Authorization": f"Bearer {NEWS_LLM_API_KEY}",
+                    "Content-Type": "application/json",
+                },
+                json={
+                    "model": NEWS_LLM_MODEL,
+                    "temperature": 0,
+                    "messages": [
+                        {"role": "system", "content": system_prompt},
+                        {"role": "user", "content": user_content},
+                    ],
+                },
+                timeout=NEWS_LLM_TIMEOUT_SECONDS,
+            )
+            response.raise_for_status()
+            content = response.json()["choices"][0]["message"]["content"]
+            return self._apply_llm_news_scores(news, self.parse_llm_json(content))
+        except Exception:
+            return None
+
+    def score_news_with_hf_router(
+        self,
+        news: pd.DataFrame,
+        symbol: str,
+        query_name: str,
+        start_date: Optional[str],
+        end_date: Optional[str],
+    ) -> Optional[pd.DataFrame]:
+        if not hf_free_chat_enabled() or news is None or news.empty:
+            return None
+
+        import requests
+
+        system_prompt, user_content = self._build_news_llm_prompt(
+            news, symbol, query_name, start_date, end_date
+        )
+
+        try:
+            response = requests.post(
+                HF_ROUTER_CHAT_URL,
+                headers={
+                    "Authorization": f"Bearer {HF_TOKEN}",
+                    "Content-Type": "application/json",
+                },
+                json={
+                    "model": NEWS_HF_MODEL,
+                    "messages": [
+                        {"role": "system", "content": system_prompt},
+                        {"role": "user", "content": user_content},
+                    ],
+                    "max_tokens": 700,
+                    "temperature": 0,
+                },
+                timeout=max(NEWS_LLM_TIMEOUT_SECONDS, HF_CHAT_TIMEOUT_SECONDS),
+            )
+            if response.status_code == 503:
+                return None
+            response.raise_for_status()
+            content = _extract_chat_completion_text(response.json())
+            if not content:
+                return None
+            return self._apply_llm_news_scores(news, self.parse_llm_json(content))
+        except Exception:
+            return None
+
+    def news_pending_llm_placeholder(self, news: pd.DataFrame) -> pd.DataFrame:
+        out = news.copy()
+        reason = (
+            "LLM 新闻评分不可用：请在 Space 配置 ASHARE_NEWS_LLM_API_KEY，"
+            "或确保 HF_TOKEN 可用以走 Hugging Face 免费推理。"
+        )
+        out["sentiment"] = "中性"
+        out["impact_score"] = 0.0
+        out["relevance_score"] = 0.0
+        out["event_tags"] = "待LLM评分"
+        out["reason"] = reason
         return out
 
     def parse_llm_json(self, content: str):
@@ -1701,20 +1787,31 @@ class NewsAgent:
         query_name: Optional[str] = None,
         start_date: Optional[str] = None,
         end_date: Optional[str] = None,
-        use_llm: bool = False,
+        use_llm: bool = True,
     ) -> pd.DataFrame:
+        symbol_text = normalize_symbol(symbol) if symbol else ""
+        query = query_name or self.get_query_name(symbol_text) if symbol_text else ""
+
         out = None
-        if use_llm:
+        if use_llm and self.news_llm_available():
             out = self.score_news_with_llm(
                 news=news,
-                symbol=normalize_symbol(symbol) if symbol else "",
-                query_name=query_name or "",
+                symbol=symbol_text,
+                query_name=query,
                 start_date=start_date,
                 end_date=end_date,
             )
+            if out is None:
+                out = self.score_news_with_hf_router(
+                    news=news,
+                    symbol=symbol_text,
+                    query_name=query,
+                    start_date=start_date,
+                    end_date=end_date,
+                )
 
         if out is None:
-            out = self.fallback_score_news(news)
+            out = self.news_pending_llm_placeholder(news)
 
         display_cols = [
             "title", "sentiment", "impact_score", "relevance_score",
@@ -1818,7 +1915,7 @@ def format_news_markdown(news: pd.DataFrame) -> str:
         return "暂无相关新闻。可勾选「结合相关新闻要点」后重新分析。"
 
     lines = [
-        f"### 相关新闻（近 {NEWS_LOOKBACK_DAYS} 天 · 新浪财经）",
+        f"### 相关新闻（近 {NEWS_LOOKBACK_DAYS} 天 · 东方财富 + 新浪财经 · LLM 评分）",
         "点击标题即可打开原文。",
         "",
     ]
@@ -2304,11 +2401,12 @@ def analyze_one_asset(
             max_items=NEWS_MAX_ITEMS,
             start_date=news_start,
             end_date=news_end,
-            use_llm=False,
+            use_llm=True,
         )
         news_signal = NEWS_AGENT.aggregate_news_signal(news_df)
+        llm_tag = "LLM" if NEWS_AGENT.news_llm_available() else "LLM未就绪"
         news_signal["news_summary"] = (
-            f"近{NEWS_LOOKBACK_DAYS}天新浪财经（{news_start}~{news_end}）共 {len(news_df)} 条。"
+            f"近{NEWS_LOOKBACK_DAYS}天东财+新浪（{news_start}~{news_end}）共 {len(news_df)} 条，{llm_tag}评分。"
             + str(news_signal.get("news_summary", ""))
         )
 
@@ -3485,9 +3583,10 @@ with gr.Blocks(title="A股/ETF 智能持仓助手") as demo:
             ## 新闻分析说明
 
             新闻模块不会直接决定买卖。  
-            为加快「一键分析」，新闻仅抓取**新浪财经**，且只保留**近一周**标题。  
+            新闻来源为**东方财富 + 新浪财经**，时间范围为**近两周**（默认 14 天）。  
+            新闻情绪**仅由 LLM 批量打分**（可用 OpenAI 兼容 API 或 Space 的 HF_TOKEN），不使用关键词规则。  
             新闻标题可直接点击跳转原文。  
-            它只会根据标题中的利好、利空、监管、业绩、资金流等关键词，对技术评分做有限调整。  
+            它只对技术评分做有限调整（约 ±10 分）。  
             新闻调整范围约为 -10 到 +10 分，避免单条新闻标题造成过度决策。
 
             ## 风险提示
