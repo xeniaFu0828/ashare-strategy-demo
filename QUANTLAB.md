@@ -12,12 +12,55 @@ artifacts/          → 训练结果（可提交到 Space）
 data_cache/         → 本地行情缓存（不上传）
 ```
 
-## 本地运行
+## 本地训练（三步）
+
+### 1. 一次性环境准备
 
 ```bash
+cd /path/to/ashare-strategy-demo
+python3 -m venv .venv
+source .venv/bin/activate   # Windows: .venv\Scripts\activate
 pip install -r requirements-quantlab.txt
+```
+
+### 2. 训练（约 3–5 分钟，需联网拉 AKShare）
+
+```bash
+# 方式 A：一键脚本
+bash scripts/train_local.sh
+
+# 方式 B：直接命令
 python scripts/train_experiment.py
+```
+
+可选参数示例：
+
+```bash
+python scripts/train_experiment.py --start 20200101 --symbols 600519,300750,510300
+```
+
+### 3. 把评分推到 Hugging Face Space
+
+前台 `app.py` **只读** `artifacts/scores/latest_scores.csv`，不训练。
+
+```bash
+git add artifacts/scores/latest_scores.csv artifacts/reports/latest_model_report.json
+git commit -m "Update quantlab scores"
+git push origin main
+```
+
+Space 重建后，分析页「使用模型分」会显示「是」。
+
+### 日常只刷新分数（不重新 walk-forward）
+
+```bash
 python scripts/update_latest_scores.py
+git add artifacts/scores/latest_scores.csv && git commit -m "Refresh scores" && git push
+```
+
+### 仅跑回测报告
+
+```bash
 python scripts/run_walk_forward.py
 ```
 
