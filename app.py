@@ -890,6 +890,158 @@ SIGNAL_AGENT = SignalAgent()
 
 
 # ============================================================
+# 4.5 SymbolProfileAgent：代码 → 名称 / 板块
+# ============================================================
+
+class SymbolProfileAgent:
+    ETF_NAMES = {
+        "510300": "沪深300 ETF",
+        "510500": "中证500 ETF",
+        "159915": "创业板 ETF",
+        "588000": "科创50 ETF",
+        "510880": "红利 ETF",
+        "512890": "红利低波 ETF",
+        "515180": "中证红利 ETF",
+        "512100": "中证1000 ETF",
+    }
+
+    NAME_FALLBACK = {
+        "600519": "贵州茅台",
+        "300750": "宁德时代",
+        "000001": "平安银行",
+        "600036": "招商银行",
+        "601318": "中国平安",
+        "000333": "美的集团",
+        "002415": "海康威视",
+        "002594": "比亚迪",
+        "600276": "恒瑞医药",
+        "688981": "中芯国际",
+        "000651": "格力电器",
+        "300760": "迈瑞医疗",
+        "300274": "阳光电源",
+    }
+
+    def __init__(self):
+        self._code_name_map: Optional[Dict[str, str]] = None
+        self._sector_cache: Dict[str, str] = {}
+
+    def _ensure_code_name_map(self) -> Dict[str, str]:
+        if self._code_name_map is not None:
+            return self._code_name_map
+
+        mapping = dict(self.NAME_FALLBACK)
+
+        try:
+            import akshare as ak
+
+            loaders = [
+                (getattr(ak, "stock_info_sh_name_code", None), ("证券代码", "证券简称")),
+                (getattr(ak, "stock_info_sz_name_code", None), ("A股代码", "A股简称")),
+            ]
+
+            for loader, (code_col, name_col) in loaders:
+                if loader is None:
+                    continue
+                try:
+                    df = loader()
+                    if df is None or df.empty:
+                        continue
+                    for _, row in df.iterrows():
+                        try:
+                            code = normalize_symbol(str(row[code_col]))
+                            name = str(row[name_col]).strip()
+                        except Exception:
+                            continue
+                        if code and name:
+                            mapping[code] = name
+                except Exception:
+                    continue
+        except Exception:
+            pass
+
+        self._code_name_map = mapping
+        return mapping
+
+    def _profile_from_em(self, symbol: str) -> Dict[str, str]:
+        try:
+            import akshare as ak
+
+            info = ak.stock_individual_info_em(symbol=symbol)
+            if info is None or info.empty:
+                return {}
+
+            item_col = "item" if "item" in info.columns else info.columns[0]
+            value_col = "value" if "value" in info.columns else info.columns[1]
+            mapping = dict(zip(info[item_col].astype(str), info[value_col].astype(str)))
+
+            name = ""
+            for key in ("股票简称", "证券简称", "简称", "股票名称"):
+                value = str(mapping.get(key, "")).strip()
+                if value and value != "--":
+                    name = value
+                    break
+
+            sector = ""
+            for key in ("行业", "所属行业", "板块", "概念板块"):
+                value = str(mapping.get(key, "")).strip()
+                if value and value != "--":
+                    sector = value
+                    break
+
+            return {"name": name, "sector": sector}
+        except Exception:
+            return {}
+
+    def get_name(self, symbol: str) -> str:
+        symbol = normalize_symbol(symbol)
+
+        if symbol in self.ETF_NAMES:
+            return self.ETF_NAMES[symbol]
+
+        code_map = self._ensure_code_name_map()
+        if symbol in code_map:
+            return code_map[symbol]
+
+        em_profile = self._profile_from_em(symbol)
+        if em_profile.get("name"):
+            return em_profile["name"]
+
+        return symbol
+
+    def get_sector(self, symbol: str) -> str:
+        symbol = normalize_symbol(symbol)
+
+        if symbol in self._sector_cache:
+            return self._sector_cache[symbol]
+
+        if is_probable_etf(symbol):
+            if symbol.startswith(("510", "511", "512", "513", "515", "516", "517", "518", "560", "561", "562", "563", "588")):
+                sector = "宽基/策略 ETF"
+            elif symbol.startswith(("159", "150", "161", "162")):
+                sector = "行业/主题 ETF"
+            else:
+                sector = "ETF"
+            self._sector_cache[symbol] = sector
+            return sector
+
+        em_profile = self._profile_from_em(symbol)
+        sector = em_profile.get("sector", "")
+        self._sector_cache[symbol] = sector
+        return sector
+
+    def get_profile(self, symbol: str) -> Dict[str, str]:
+        symbol = normalize_symbol(symbol)
+        return {
+            "代码": symbol,
+            "名称": self.get_name(symbol),
+            "所属板块": self.get_sector(symbol),
+        }
+
+
+SYMBOL_PROFILE = SymbolProfileAgent()
+
+
+# ============================================================
 # 5. NewsAgent：相关新闻与事件影响
 # ============================================================
 
@@ -898,11 +1050,12 @@ class NewsAgent:
     新闻 Agent。
 
     逻辑：
-    1. 优先尝试 AKShare 个股新闻；
-    2. 再尝试新浪财经个股资讯；
-    3. 若配置 LLM，则一次性批量判断相关新闻相关度和利好/利空；
-    4. 未配置或调用失败时，用关键词规则回退；
-    5. 新闻最多调整综合分 ±10，避免新闻标题噪声过度影响决策。
+    1. 东方财富个股新闻（AKShare）；
+    2. 财联社 / 同花顺 / 东方财富 / 新浪全球资讯流（按名称与代码过滤）；
+    3. 新浪财经个股资讯页（HTML 抓取）；
+    4. 若配置 LLM，则批量判断相关度和利好/利空；
+    5. 未配置或调用失败时，用关键词规则回退；
+    6. 新闻最多调整综合分 ±10，避免新闻标题噪声过度影响决策。
     """
 
     POSITIVE_KEYWORDS = [
@@ -927,60 +1080,157 @@ class NewsAgent:
         "信用风险", "系统性风险"
     ]
 
-    ETF_KEYWORDS = {
-        "510300": "沪深300 ETF",
-        "510500": "中证500 ETF",
-        "159915": "创业板 ETF",
-        "588000": "科创50 ETF",
-        "510880": "红利 ETF",
-        "512890": "红利低波 ETF",
-        "515180": "中证红利 ETF",
-        "512100": "中证1000 ETF",
-    }
-
     SINA_NEWS_MAX_PAGES = 3
 
-    STOCK_NAME_FALLBACK = {
-        "600519": "贵州茅台",
-        "300750": "宁德时代",
-        "000001": "平安银行",
-        "600036": "招商银行",
-        "601318": "中国平安",
-        "000333": "美的集团",
-        "002415": "海康威视",
-        "002594": "比亚迪",
-        "600276": "恒瑞医药",
-        "688981": "中芯国际",
-        "000651": "格力电器",
-        "300760": "迈瑞医疗",
-        "300274": "阳光电源",
-    }
+    GLOBAL_NEWS_SOURCES = [
+        ("stock_info_global_cls", "财联社", "财联社电报"),
+        ("stock_info_global_ths", "同花顺", "同花顺资讯"),
+        ("stock_info_global_em", "东方财富", "东方财富资讯流"),
+        ("stock_info_global_sina", "新浪财经", "新浪财经资讯流"),
+    ]
 
     def get_query_name(self, symbol: str) -> str:
-        symbol = normalize_symbol(symbol)
+        return SYMBOL_PROFILE.get_name(symbol)
 
-        if symbol in self.ETF_KEYWORDS:
-            return self.ETF_KEYWORDS[symbol]
+    @staticmethod
+    def _normalize_news_link(link: str) -> str:
+        link = str(link or "").strip()
+        if not link:
+            return ""
+        if link.startswith("//"):
+            return "https:" + link
+        if link.startswith("/"):
+            return "https://finance.sina.com.cn" + link
+        return link
 
-        if symbol in self.STOCK_NAME_FALLBACK:
-            return self.STOCK_NAME_FALLBACK[symbol]
+    @staticmethod
+    def _title_match_keywords(title: str, symbol: str, query_name: str) -> bool:
+        title = str(title or "")
+        keywords = [symbol]
 
+        if query_name and query_name != symbol and len(query_name) >= 2:
+            keywords.append(query_name)
+
+        short_name = query_name.replace(" ", "")
+        if len(short_name) >= 2 and short_name not in keywords:
+            keywords.append(short_name)
+
+        return any(keyword and keyword in title for keyword in keywords)
+
+    def _rows_from_akshare_df(
+        self,
+        df: pd.DataFrame,
+        symbol: str,
+        source: str,
+        news_source: str,
+    ) -> List[Dict]:
+        if df is None or df.empty:
+            return []
+
+        rename_map = {
+            "新闻标题": "title",
+            "标题": "title",
+            "title": "title",
+            "发布时间": "published",
+            "时间": "published",
+            "发布日期": "published",
+            "published": "published",
+            "文章来源": "source",
+            "来源": "source",
+            "source": "source",
+            "新闻链接": "link",
+            "链接": "link",
+            "link": "link",
+            "url": "link",
+            "新闻内容": "content",
+            "内容": "content",
+            "content": "content",
+        }
+
+        out = df.copy().rename(columns={k: v for k, v in rename_map.items() if k in df.columns})
+
+        if "title" not in out.columns:
+            first_col = out.columns[0]
+            out["title"] = out[first_col].astype(str)
+
+        for col in ("source", "published", "link", "content"):
+            if col not in out.columns:
+                out[col] = ""
+
+        rows = []
+        for _, row in out.iterrows():
+            title = str(row.get("title", "")).strip()
+            if not title:
+                continue
+            rows.append({
+                "title": title,
+                "source": str(row.get("source", source) or source).strip() or source,
+                "published": str(row.get("published", "")).strip(),
+                "link": self._normalize_news_link(row.get("link", "")),
+                "query": symbol,
+                "news_source": news_source,
+                "content": str(row.get("content", "")).strip(),
+            })
+
+        return rows
+
+    def fetch_filtered_global_news(
+        self,
+        ak_func_name: str,
+        source_label: str,
+        news_source_label: str,
+        symbol: str,
+        query_name: str,
+        max_items: int = 6,
+    ) -> pd.DataFrame:
         try:
             import akshare as ak
-            info = ak.stock_individual_info_em(symbol=symbol)
+            import inspect
 
-            if info is not None and not info.empty:
-                candidates = info.astype(str).values.flatten().tolist()
+            func = getattr(ak, ak_func_name, None)
+            if func is None:
+                return pd.DataFrame()
 
-                for item in candidates:
-                    item = str(item).strip()
-                    if len(item) >= 2 and not item.isdigit() and "A股" not in item and "人民币" not in item:
-                        return item
+            params = inspect.signature(func).parameters
+            if "symbol" in params:
+                raw = func(symbol=symbol)
+            else:
+                raw = func()
 
+            rows = []
+            for item in self._rows_from_akshare_df(raw, symbol, source_label, news_source_label):
+                if self._title_match_keywords(item["title"], symbol, query_name):
+                    rows.append(item)
+                if len(rows) >= max_items:
+                    break
+
+            return pd.DataFrame(rows)
         except Exception:
-            pass
+            return pd.DataFrame()
 
-        return symbol
+    def fetch_cjzc_news(
+        self,
+        symbol: str,
+        query_name: str,
+        max_items: int = 4,
+    ) -> pd.DataFrame:
+        try:
+            import akshare as ak
+
+            if not hasattr(ak, "stock_info_cjzc_em"):
+                return pd.DataFrame()
+
+            raw = ak.stock_info_cjzc_em()
+            rows = []
+            for item in self._rows_from_akshare_df(raw, symbol, "东方财富", "东方财富财经早餐"):
+                if self._title_match_keywords(item["title"], symbol, query_name):
+                    rows.append(item)
+                if len(rows) >= max_items:
+                    break
+
+            return pd.DataFrame(rows)
+        except Exception:
+            return pd.DataFrame()
 
     def filter_news_by_date(
         self,
@@ -1097,6 +1347,7 @@ class NewsAgent:
                 if not title or not link or link in seen_links:
                     continue
 
+                link = self._normalize_news_link(link)
                 seen_links.add(link)
                 rows.append({
                     "title": title,
@@ -1132,44 +1383,15 @@ class NewsAgent:
                 return pd.DataFrame()
 
             df = ak.stock_news_em(symbol=normalize_symbol(symbol))
-
-            if df is None or df.empty:
-                return pd.DataFrame()
-
-            df = df.copy()
-
-            rename_map = {
-                "新闻标题": "title",
-                "标题": "title",
-                "发布时间": "published",
-                "时间": "published",
-                "文章来源": "source",
-                "来源": "source",
-                "新闻链接": "link",
-                "链接": "link",
-                "新闻内容": "content",
-                "内容": "content",
-            }
-
-            df = df.rename(columns={k: v for k, v in rename_map.items() if k in df.columns})
-
-            if "title" not in df.columns:
-                possible_cols = df.columns.tolist()
-                if possible_cols:
-                    df["title"] = df[possible_cols[0]].astype(str)
-                else:
-                    return pd.DataFrame()
-
-            for col in ["source", "published", "link", "content"]:
-                if col not in df.columns:
-                    df[col] = ""
-
-            df["query"] = normalize_symbol(symbol)
-            df["news_source"] = "东方财富个股新闻(AKShare)"
-
-            df = df[["title", "source", "published", "link", "query", "news_source", "content"]]
-            df = self.filter_news_by_date(df, start_date, end_date)
-            return df.head(max_items)
+            rows = self._rows_from_akshare_df(
+                df,
+                normalize_symbol(symbol),
+                source="东方财富",
+                news_source="东方财富个股新闻",
+            )
+            news = pd.DataFrame(rows)
+            news = self.filter_news_by_date(news, start_date, end_date)
+            return news.head(max_items)
 
         except Exception:
             return pd.DataFrame()
@@ -1189,21 +1411,43 @@ class NewsAgent:
         if start_date and end_date:
             start_date, end_date = normalize_requested_date_range(start_date, end_date)
 
+        per_source_limit = max(4, max_items)
+
         ak_news = self.fetch_akshare_news(
             symbol,
-            max_items=max_items,
+            max_items=per_source_limit,
             start_date=start_date,
-            end_date=end_date
+            end_date=end_date,
         )
         if not ak_news.empty:
             frames.append(ak_news)
 
+        for func_name, source_label, news_source_label in self.GLOBAL_NEWS_SOURCES:
+            global_news = self.fetch_filtered_global_news(
+                ak_func_name=func_name,
+                source_label=source_label,
+                news_source_label=news_source_label,
+                symbol=symbol,
+                query_name=query_name,
+                max_items=per_source_limit,
+            )
+            if not global_news.empty:
+                frames.append(global_news)
+
+        cjzc_news = self.fetch_cjzc_news(
+            symbol=symbol,
+            query_name=query_name,
+            max_items=3,
+        )
+        if not cjzc_news.empty:
+            frames.append(cjzc_news)
+
         try:
             sina_news = self.fetch_sina_news(
                 symbol,
-                max_items=max_items,
+                max_items=per_source_limit,
                 start_date=start_date,
-                end_date=end_date
+                end_date=end_date,
             )
             if not sina_news.empty:
                 frames.append(sina_news)
@@ -1219,7 +1463,11 @@ class NewsAgent:
         news = pd.concat(frames, axis=0, ignore_index=True)
 
         news["title"] = news["title"].astype(str)
-        news = news.drop_duplicates(subset=["title"]).head(max_items).reset_index(drop=True)
+        news["link"] = news["link"].astype(str)
+        news["title_key"] = news["title"].str.replace(r"\s+", "", regex=True).str.slice(0, 80)
+        news = news.drop_duplicates(subset=["title_key"], keep="first")
+        news = news.drop(columns=["title_key"])
+        news = news.head(max(max_items, 12)).reset_index(drop=True)
         news = self.filter_news_by_date(news, start_date, end_date)
 
         scored = self.score_news(
@@ -1561,11 +1809,64 @@ class NewsAgent:
 NEWS_AGENT = NewsAgent()
 
 
+def escape_markdown_link_text(text: str) -> str:
+    text = str(text or "").strip()
+    return text.replace("[", "（").replace("]", "）")
+
+
+def format_news_markdown(news: pd.DataFrame) -> str:
+    if news is None or news.empty:
+        return "暂无相关新闻。可勾选「结合相关新闻要点」后重新分析。"
+
+    lines = [
+        "### 相关新闻",
+        "点击标题即可打开原文（无链接的条目仅展示文字）。",
+        "",
+    ]
+
+    for idx, row in news.reset_index(drop=True).iterrows():
+        title = str(row.get("title", "")).strip()
+        link = str(row.get("link", "")).strip()
+        sentiment = str(row.get("sentiment", ""))
+        impact = row.get("impact_score", "")
+        relevance = row.get("relevance_score", "")
+        tags = str(row.get("event_tags", ""))
+        reason = str(row.get("reason", ""))
+        source = str(row.get("source", ""))
+        published = str(row.get("published", ""))
+        news_source = str(row.get("news_source", ""))
+
+        if link.startswith("http"):
+            title_md = f"[{escape_markdown_link_text(title)}]({link})"
+        else:
+            title_md = escape_markdown_link_text(title)
+
+        lines.append(f"{idx + 1}. {title_md}")
+        meta_parts = [
+            f"情绪：{sentiment}" if sentiment else "",
+            f"影响：{impact}" if str(impact) not in {"", "nan"} else "",
+            f"相关度：{relevance}" if str(relevance) not in {"", "nan"} else "",
+            f"来源：{source}" if source else "",
+            f"渠道：{news_source}" if news_source else "",
+            f"时间：{published}" if published else "",
+        ]
+        meta_parts = [part for part in meta_parts if part]
+        if meta_parts:
+            lines.append("   - " + " | ".join(meta_parts))
+        if tags:
+            lines.append(f"   - 标签：{tags}")
+        if reason:
+            lines.append(f"   - 理由：{reason}")
+        lines.append("")
+
+    return "\n".join(lines)
+
+
 def format_news_display(news: pd.DataFrame) -> pd.DataFrame:
     if news is None or news.empty:
         return pd.DataFrame(columns=[
             "标题", "情绪", "影响分", "相关度", "事件标签", "判断理由",
-            "来源", "发布时间", "数据源", "链接"
+            "来源", "发布时间", "数据源",
         ])
 
     rename_map = {
@@ -1584,12 +1885,22 @@ def format_news_display(news: pd.DataFrame) -> pd.DataFrame:
     out = news.copy().rename(columns=rename_map)
     cols = [
         "标题", "情绪", "影响分", "相关度", "事件标签", "判断理由",
-        "来源", "发布时间", "数据源", "链接"
+        "来源", "发布时间", "数据源",
     ]
 
     for col in cols:
         if col not in out.columns:
             out[col] = ""
+
+    if "链接" in out.columns:
+        out["标题"] = out.apply(
+            lambda row: (
+                f"[{row['标题']}]({row['链接']})"
+                if str(row.get("链接", "")).startswith("http")
+                else row["标题"]
+            ),
+            axis=1,
+        )
 
     return out[cols].copy()
 
@@ -2028,8 +2339,12 @@ def analyze_one_asset(
     stop_loss = latest_close * 0.92 if not pd.isna(latest_close) else np.nan
     observe_price = latest_close * 1.03 if not pd.isna(latest_close) else np.nan
 
+    profile = SYMBOL_PROFILE.get_profile(symbol)
+
     row = {
         "代码": symbol,
+        "名称": profile["名称"],
+        "所属板块": profile["所属板块"],
         "类型": asset_type,
         "数据日期": data_date,
         "当前价格": round(metrics.get("close", np.nan), 3),
@@ -2290,8 +2605,9 @@ def run_recommendation_pool(
     df = pd.DataFrame(rows)
 
     for key, default in [
-        ("推荐来源", "本地候选池"),
+        ("名称", ""),
         ("所属板块", ""),
+        ("推荐来源", "本地候选池"),
         ("板块排名", ""),
         ("板块20日涨幅", ""),
         ("接口20日涨幅", ""),
@@ -2307,12 +2623,20 @@ def run_recommendation_pool(
         for key, value in meta.items():
             df.at[idx, key] = value
 
+        profile = SYMBOL_PROFILE.get_profile(normalize_symbol(str(symbol)))
+        if not str(df.at[idx, "名称"]).strip() or df.at[idx, "名称"] == symbol:
+            df.at[idx, "名称"] = profile["名称"]
+        if not str(df.at[idx, "所属板块"]).strip():
+            df.at[idx, "所属板块"] = profile["所属板块"] or meta.get("所属板块", "")
+
     df["综合评分"] = pd.to_numeric(df["综合评分"], errors="coerce")
 
     df = df.sort_values("综合评分", ascending=False).head(int(top_n))
 
     left_cols = [
         "代码",
+        "名称",
+        "所属板块",
         "类型",
         "数据日期",
         "当前价格",
@@ -2358,7 +2682,7 @@ def recommendation_context_text(recommend_df) -> str:
         return "当前还没有推荐结果。"
 
     cols = [
-        "代码", "类型", "综合评分", "建议动作", "推荐来源", "所属板块",
+        "代码", "名称", "所属板块", "类型", "综合评分", "建议动作", "推荐来源",
         "接口20日涨幅", "近20日涨跌", "RSI", "技术理由", "技术风险"
     ]
     existing_cols = [col for col in cols if col in recommend_df.columns]
@@ -2597,6 +2921,8 @@ def run_portfolio_assistant(
 
         portfolio_cols = [
             "代码",
+            "名称",
+            "所属板块",
             "类型",
             "数据日期",
             "技术评分",
@@ -2632,7 +2958,7 @@ def run_portfolio_assistant(
 
         focus_df = detail_data[focus_symbol]
         focus_news = news_data.get(focus_symbol, pd.DataFrame())
-        focus_news_display = format_news_display(focus_news)
+        focus_news_display = format_news_markdown(focus_news)
 
         price_fig = REPORT_AGENT.plot_price(focus_df, focus_symbol)
         score_fig = REPORT_AGENT.plot_score_bar(decision_df)
@@ -2647,7 +2973,7 @@ def run_portfolio_assistant(
         return (
             f"分析失败：{str(e)}",
             pd.DataFrame(),
-            pd.DataFrame(),
+            "分析失败，暂无新闻。",
             None,
             None,
             None
@@ -2789,7 +3115,10 @@ with gr.Blocks(title="A股/ETF 智能持仓助手") as demo:
 
                 overall_summary = gr.Markdown(label="总体结论")
                 decision_table = gr.Dataframe(label="每只股票/ETF决策表")
-                news_table = gr.Dataframe(label="重点标的相关新闻要点")
+                news_table = gr.Markdown(
+                    label="重点标的相关新闻要点",
+                    value="分析完成后，这里会显示可点击标题跳转的新闻列表。",
+                )
                 focus_price_plot = gr.Plot(label="重点标的走势图")
                 portfolio_score_plot = gr.Plot(label="组合评分图")
                 decision_file = gr.File(label="下载分析结果 CSV")
@@ -2939,6 +3268,8 @@ with gr.Blocks(title="A股/ETF 智能持仓助手") as demo:
             ## 新闻分析说明
 
             新闻模块不会直接决定买卖。  
+            数据来源包括：东方财富个股新闻、财联社、同花顺、新浪财经等（按股票名称/代码过滤）。  
+            新闻标题可直接点击跳转原文，无需单独复制链接。  
             它只会根据标题中的利好、利空、监管、业绩、资金流等关键词，对技术评分做有限调整。  
             新闻调整范围约为 -10 到 +10 分，避免单条新闻标题造成过度决策。
 
