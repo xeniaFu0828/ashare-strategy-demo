@@ -50,10 +50,11 @@ NEWS_LOOKBACK_DAYS = max(1, env_int("ASHARE_NEWS_LOOKBACK_DAYS", 14))
 NEWS_MAX_ITEMS = max(3, env_int("ASHARE_NEWS_MAX_ITEMS", 8))
 DEFAULT_LOOKBACK_DAYS = max(1, env_int("ASHARE_DEFAULT_LOOKBACK_DAYS", 100))
 INDICATOR_WARMUP_DAYS = max(180, env_int("ASHARE_INDICATOR_WARMUP_DAYS", 320))
-NEWS_LLM_API_KEY = os.getenv("ASHARE_NEWS_LLM_API_KEY") or os.getenv("OPENAI_API_KEY", "")
+NEWS_LLM_API_KEY = os.getenv("ASHARE_NEWS_LLM_API_KEY", "").strip()
 NEWS_LLM_URL = os.getenv("ASHARE_NEWS_LLM_URL", "https://api.openai.com/v1/chat/completions")
 NEWS_LLM_MODEL = os.getenv("ASHARE_NEWS_LLM_MODEL", "gpt-4o-mini")
-NEWS_LLM_TIMEOUT_SECONDS = max(3.0, env_float("ASHARE_NEWS_LLM_TIMEOUT_SECONDS", 8.0))
+NEWS_LLM_TIMEOUT_SECONDS = max(10.0, env_float("ASHARE_NEWS_LLM_TIMEOUT_SECONDS", 35.0))
+NEWS_LLM_MAX_ITEMS = max(3, env_int("ASHARE_NEWS_LLM_MAX_ITEMS", 5))
 TOP_STOCKS_API_URL = os.getenv(
     "ASHARE_TOP_STOCKS_API_URL",
     "https://hujka-a-share-top-stocks-api.hf.space/api/top_stocks",
@@ -69,7 +70,27 @@ FREE_CHAT_MODEL_FALLBACKS = [
     ).split(",")
     if m.strip()
 ]
-HF_TOKEN = os.getenv("HF_TOKEN", "") or os.getenv("HUGGING_FACE_HUB_TOKEN", "")
+def get_hf_token() -> str:
+    for env_name in (
+        "HF_TOKEN",
+        "HUGGING_FACE_HUB_TOKEN",
+        "HUGGINGFACEHUB_API_TOKEN",
+    ):
+        token = os.getenv(env_name, "").strip()
+        if token:
+            return token
+    try:
+        from huggingface_hub import get_token
+
+        token = get_token()
+        if token:
+            return str(token).strip()
+    except Exception:
+        pass
+    return ""
+
+
+HF_TOKEN = get_hf_token()
 HF_ROUTER_CHAT_URL = os.getenv(
     "ASHARE_HF_ROUTER_URL",
     "https://router.huggingface.co/v1/chat/completions",
@@ -88,7 +109,84 @@ def hf_free_chat_enabled() -> bool:
         return False
     if _ENABLE_HF_FREE_CHAT_RAW in {"1", "true", "yes", "on"}:
         return True
-    return bool(HF_TOKEN)
+    return bool(get_hf_token())
+
+
+def extract_chat_completion_text(data: object) -> Optional[str]:
+    if not isinstance(data, dict):
+        return None
+
+    choices = data.get("choices")
+    if isinstance(choices, list) and choices:
+        message = choices[0].get("message", {})
+        if isinstance(message, dict):
+            content = str(message.get("content", "")).strip()
+            if content:
+                return content
+
+    generated = str(data.get("generated_text", "")).strip()
+    return generated or None
+
+
+def call_hf_router_messages(
+    messages: List[Dict[str, str]],
+    model_name: str,
+    max_tokens: int = 700,
+    timeout_seconds: Optional[float] = None,
+) -> Optional[str]:
+    token = get_hf_token()
+    if not token:
+        return None
+
+    import requests
+
+    timeout_seconds = timeout_seconds or max(NEWS_LLM_TIMEOUT_SECONDS, HF_CHAT_TIMEOUT_SECONDS)
+
+    try:
+        response = requests.post(
+            HF_ROUTER_CHAT_URL,
+            headers={
+                "Authorization": f"Bearer {token}",
+                "Content-Type": "application/json",
+            },
+            json={
+                "model": model_name,
+                "messages": messages,
+                "max_tokens": max_tokens,
+                "temperature": 0,
+            },
+            timeout=timeout_seconds,
+        )
+        if response.status_code in {503, 429}:
+            pass
+        else:
+            response.raise_for_status()
+            content = extract_chat_completion_text(response.json())
+            if content:
+                return content
+    except Exception:
+        pass
+
+    try:
+        from huggingface_hub import InferenceClient
+
+        client = InferenceClient(token=token, timeout=timeout_seconds)
+        completion = client.chat.completions.create(
+            model=model_name,
+            messages=messages,
+            max_tokens=max_tokens,
+            temperature=0,
+        )
+        choices = getattr(completion, "choices", None) or []
+        if choices:
+            message = getattr(choices[0], "message", None)
+            content = getattr(message, "content", None) if message is not None else None
+            if content:
+                return str(content).strip()
+    except Exception:
+        pass
+
+    return None
 
 REPO_ROOT = Path(__file__).resolve().parent
 QUANTLAB_SCORES_PATH = REPO_ROOT / "artifacts" / "scores" / "latest_scores.csv"
@@ -513,10 +611,18 @@ def environment_diagnosis():
 
     result["recommendation_chat"] = {
         "enabled": hf_free_chat_enabled(),
-        "has_hf_token": bool(HF_TOKEN),
+        "has_hf_token": bool(get_hf_token()),
         "primary_model": FREE_CHAT_MODEL,
         "fallback_models": FREE_CHAT_MODEL_FALLBACKS,
         "router_url": HF_ROUTER_CHAT_URL,
+    }
+    result["news_llm"] = {
+        "available": NEWS_AGENT.news_llm_available(),
+        "hf_free_chat": hf_free_chat_enabled(),
+        "has_hf_token": bool(get_hf_token()),
+        "has_external_api_key": NEWS_AGENT.news_llm_api_available(),
+        "hf_models": NEWS_AGENT.news_hf_models(),
+        "max_items_per_call": NEWS_LLM_MAX_ITEMS,
     }
 
     test_url("test_huggingface_network", "https://huggingface.co")
@@ -1557,6 +1663,10 @@ class NewsAgent:
     def news_llm_available(self) -> bool:
         return self.news_llm_api_available() or hf_free_chat_enabled()
 
+    def news_hf_models(self) -> List[str]:
+        models = [NEWS_HF_MODEL] + [m for m in FREE_CHAT_MODEL_FALLBACKS if m != NEWS_HF_MODEL]
+        return list(dict.fromkeys(models))
+
     def _build_news_llm_prompt(
         self,
         news: pd.DataFrame,
@@ -1566,7 +1676,7 @@ class NewsAgent:
         end_date: Optional[str],
     ) -> Tuple[str, str]:
         items = []
-        for idx, row in news.reset_index(drop=True).iterrows():
+        for idx, row in news.reset_index(drop=True).head(NEWS_LLM_MAX_ITEMS).iterrows():
             items.append({
                 "index": int(idx),
                 "title": str(row.get("title", ""))[:180],
@@ -1697,7 +1807,10 @@ class NewsAgent:
             )
             response.raise_for_status()
             content = response.json()["choices"][0]["message"]["content"]
-            return self._apply_llm_news_scores(news, self.parse_llm_json(content))
+            prompt_news = news.reset_index(drop=True).head(NEWS_LLM_MAX_ITEMS).copy()
+            scored = self._apply_llm_news_scores(prompt_news, self.parse_llm_json(content))
+            if scored is not None:
+                return self._merge_news_llm_scores(news, scored)
         except Exception:
             return None
 
@@ -1712,45 +1825,77 @@ class NewsAgent:
         if not hf_free_chat_enabled() or news is None or news.empty:
             return None
 
-        import requests
-
+        prompt_news = news.reset_index(drop=True).head(NEWS_LLM_MAX_ITEMS).copy()
         system_prompt, user_content = self._build_news_llm_prompt(
-            news, symbol, query_name, start_date, end_date
+            prompt_news, symbol, query_name, start_date, end_date
         )
+        messages = [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_content},
+        ]
 
-        try:
-            response = requests.post(
-                HF_ROUTER_CHAT_URL,
-                headers={
-                    "Authorization": f"Bearer {HF_TOKEN}",
-                    "Content-Type": "application/json",
-                },
-                json={
-                    "model": NEWS_HF_MODEL,
-                    "messages": [
-                        {"role": "system", "content": system_prompt},
-                        {"role": "user", "content": user_content},
-                    ],
-                    "max_tokens": 700,
-                    "temperature": 0,
-                },
-                timeout=max(NEWS_LLM_TIMEOUT_SECONDS, HF_CHAT_TIMEOUT_SECONDS),
+        for model_name in self.news_hf_models():
+            content = call_hf_router_messages(
+                messages=messages,
+                model_name=model_name,
+                max_tokens=900,
             )
-            if response.status_code == 503:
-                return None
-            response.raise_for_status()
-            content = _extract_chat_completion_text(response.json())
             if not content:
-                return None
-            return self._apply_llm_news_scores(news, self.parse_llm_json(content))
-        except Exception:
-            return None
+                continue
+
+            parsed = self.parse_llm_json(content)
+            scored = self._apply_llm_news_scores(prompt_news, parsed)
+            if scored is not None:
+                return self._merge_news_llm_scores(news, scored)
+
+            content_retry = call_hf_router_messages(
+                messages=[
+                    {"role": "system", "content": system_prompt},
+                    {
+                        "role": "user",
+                        "content": user_content
+                        + "\n\n上次输出无法解析。请只返回合法 JSON 数组，不要 Markdown，不要解释。",
+                    },
+                ],
+                model_name=model_name,
+                max_tokens=900,
+            )
+            if content_retry:
+                scored = self._apply_llm_news_scores(prompt_news, self.parse_llm_json(content_retry))
+                if scored is not None:
+                    return self._merge_news_llm_scores(news, scored)
+
+        return None
+
+    def _merge_news_llm_scores(self, news: pd.DataFrame, scored_subset: pd.DataFrame) -> pd.DataFrame:
+        full = news.reset_index(drop=True).copy()
+        subset = scored_subset.reset_index(drop=True)
+        score_cols = ["sentiment", "impact_score", "relevance_score", "event_tags", "reason"]
+
+        for col in score_cols:
+            if col not in full.columns:
+                full[col] = ""
+            full.loc[: len(subset) - 1, col] = subset[col].values
+
+        if len(subset) < len(full):
+            for idx in range(len(subset), len(full)):
+                full.at[idx, "sentiment"] = "中性"
+                full.at[idx, "impact_score"] = 0.0
+                full.at[idx, "relevance_score"] = 0.0
+                full.at[idx, "event_tags"] = "未送入LLM"
+                full.at[idx, "reason"] = "仅前几条新闻做了 LLM 批量评分"
+
+        return full
 
     def news_pending_llm_placeholder(self, news: pd.DataFrame) -> pd.DataFrame:
         out = news.copy()
+        token_ok = bool(get_hf_token())
+        api_ok = self.news_llm_api_available()
         reason = (
-            "LLM 新闻评分不可用：请在 Space 配置 ASHARE_NEWS_LLM_API_KEY，"
-            "或确保 HF_TOKEN 可用以走 Hugging Face 免费推理。"
+            "LLM 新闻评分暂不可用。"
+            f" HF_TOKEN={'有' if token_ok else '无'}，"
+            f" ASHARE_NEWS_LLM_API_KEY={'有' if api_ok else '无'}。"
+            " Space 一般自带 HF_TOKEN；也可在 Secrets 添加 ASHARE_NEWS_LLM_API_KEY。"
         )
         out["sentiment"] = "中性"
         out["impact_score"] = 0.0
@@ -1771,14 +1916,23 @@ class NewsAgent:
         except Exception:
             pass
 
-        match = re.search(r"\[[\s\S]*\]", text)
-        if not match:
-            return None
+        for pattern in (r"\[[\s\S]*\]", r"\{[\s\S]*\}"):
+            match = re.search(pattern, text)
+            if not match:
+                continue
+            try:
+                parsed = json.loads(match.group(0))
+                if isinstance(parsed, list):
+                    return parsed
+                if isinstance(parsed, dict):
+                    for key in ("news", "items", "results", "data"):
+                        value = parsed.get(key)
+                        if isinstance(value, list):
+                            return value
+            except Exception:
+                continue
 
-        try:
-            return json.loads(match.group(0))
-        except Exception:
-            return None
+        return None
 
     def score_news(
         self,
@@ -1794,15 +1948,16 @@ class NewsAgent:
 
         out = None
         if use_llm and self.news_llm_available():
-            out = self.score_news_with_llm(
-                news=news,
-                symbol=symbol_text,
-                query_name=query,
-                start_date=start_date,
-                end_date=end_date,
-            )
-            if out is None:
+            if hf_free_chat_enabled():
                 out = self.score_news_with_hf_router(
+                    news=news,
+                    symbol=symbol_text,
+                    query_name=query,
+                    start_date=start_date,
+                    end_date=end_date,
+                )
+            if out is None and self.news_llm_api_available():
+                out = self.score_news_with_llm(
                     news=news,
                     symbol=symbol_text,
                     query_name=query,
@@ -2882,19 +3037,7 @@ def build_recommendation_chat_messages(
 
 
 def _extract_chat_completion_text(data: object) -> Optional[str]:
-    if not isinstance(data, dict):
-        return None
-
-    choices = data.get("choices")
-    if isinstance(choices, list) and choices:
-        message = choices[0].get("message", {})
-        if isinstance(message, dict):
-            content = str(message.get("content", "")).strip()
-            if content:
-                return content
-
-    generated = str(data.get("generated_text", "")).strip()
-    return generated or None
+    return extract_chat_completion_text(data)
 
 
 def call_hf_router_chat_model(
@@ -2903,37 +3046,14 @@ def call_hf_router_chat_model(
     history: Optional[List[Dict]] = None,
     model_name: Optional[str] = None,
 ) -> Optional[str]:
-    if not HF_TOKEN:
-        return None
-
-    import requests
-
     model_name = model_name or FREE_CHAT_MODEL
     messages = build_recommendation_chat_messages(message, recommend_df, history)
-
-    try:
-        response = requests.post(
-            HF_ROUTER_CHAT_URL,
-            headers={
-                "Authorization": f"Bearer {HF_TOKEN}",
-                "Content-Type": "application/json",
-            },
-            json={
-                "model": model_name,
-                "messages": messages,
-                "max_tokens": HF_CHAT_MAX_TOKENS,
-                "temperature": 0.35,
-            },
-            timeout=HF_CHAT_TIMEOUT_SECONDS,
-        )
-
-        if response.status_code == 503:
-            return None
-
-        response.raise_for_status()
-        return _extract_chat_completion_text(response.json())
-    except Exception:
-        return None
+    return call_hf_router_messages(
+        messages=messages,
+        model_name=model_name,
+        max_tokens=HF_CHAT_MAX_TOKENS,
+        timeout_seconds=HF_CHAT_TIMEOUT_SECONDS,
+    )
 
 
 def call_hf_legacy_text_model(
@@ -2941,7 +3061,8 @@ def call_hf_legacy_text_model(
     recommend_df,
     model_name: str,
 ) -> Optional[str]:
-    if not HF_TOKEN:
+    token = get_hf_token()
+    if not token:
         return None
 
     import requests
@@ -2958,7 +3079,7 @@ def call_hf_legacy_text_model(
     try:
         response = requests.post(
             url,
-            headers={"Authorization": f"Bearer {HF_TOKEN}"},
+            headers={"Authorization": f"Bearer {token}"},
             json={
                 "inputs": prompt,
                 "parameters": {
@@ -2976,7 +3097,7 @@ def call_hf_legacy_text_model(
         if isinstance(data, list) and data:
             text = str(data[0].get("generated_text", "")).strip()
             return text or None
-        return _extract_chat_completion_text(data)
+        return extract_chat_completion_text(data)
     except Exception:
         return None
 
