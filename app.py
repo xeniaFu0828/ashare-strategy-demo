@@ -45,7 +45,9 @@ def env_float(name: str, default: float) -> float:
 MAX_ANALYSIS_WORKERS = max(1, env_int("ASHARE_MAX_WORKERS", 4))
 CACHE_TTL_SECONDS = max(0, env_int("ASHARE_CACHE_TTL_SECONDS", 6 * 60 * 60))
 CACHE_DIR = Path(os.getenv("ASHARE_CACHE_DIR", "/tmp/ashare_strategy_cache"))
-NEWS_TIMEOUT_SECONDS = max(2.0, env_float("ASHARE_NEWS_TIMEOUT_SECONDS", 6.0))
+NEWS_TIMEOUT_SECONDS = max(2.0, env_float("ASHARE_NEWS_TIMEOUT_SECONDS", 4.0))
+NEWS_LOOKBACK_DAYS = max(1, env_int("ASHARE_NEWS_LOOKBACK_DAYS", 7))
+NEWS_MAX_ITEMS = max(3, env_int("ASHARE_NEWS_MAX_ITEMS", 6))
 DEFAULT_LOOKBACK_DAYS = max(1, env_int("ASHARE_DEFAULT_LOOKBACK_DAYS", 100))
 INDICATOR_WARMUP_DAYS = max(180, env_int("ASHARE_INDICATOR_WARMUP_DAYS", 320))
 NEWS_LLM_API_KEY = os.getenv("ASHARE_NEWS_LLM_API_KEY") or os.getenv("OPENAI_API_KEY", "")
@@ -108,6 +110,14 @@ def default_end_date_text() -> str:
 
 def default_start_date_text() -> str:
     return (china_now() - timedelta(days=DEFAULT_LOOKBACK_DAYS)).strftime("%Y%m%d")
+
+
+def news_analysis_date_range(end_date: Optional[str] = None) -> Tuple[str, str]:
+    """新闻只分析近 N 天（默认 7 天），与行情回看区间分离。"""
+    end_text = clamp_future_end_date(end_date or default_end_date_text())
+    end = pd.to_datetime(normalize_date(end_text), format="%Y%m%d")
+    start = end - pd.Timedelta(days=NEWS_LOOKBACK_DAYS)
+    return start.strftime("%Y%m%d"), end_text
 
 
 # ============================================================
@@ -1084,12 +1094,10 @@ class NewsAgent:
     新闻 Agent。
 
     逻辑：
-    1. 东方财富个股新闻（AKShare）；
-    2. 财联社 / 同花顺 / 东方财富 / 新浪全球资讯流（按名称与代码过滤）；
-    3. 新浪财经个股资讯页（HTML 抓取）；
-    4. 若配置 LLM，则批量判断相关度和利好/利空；
-    5. 未配置或调用失败时，用关键词规则回退；
-    6. 新闻最多调整综合分 ±10，避免新闻标题噪声过度影响决策。
+    1. 仅新浪财经个股资讯（HTML 抓取，速度优先）；
+    2. 只保留近一周新闻（默认 7 天，可用环境变量调整）；
+    3. 默认关键词规则打分（不调用付费 LLM）；
+    4. 新闻最多调整综合分 ±10，避免新闻标题噪声过度影响决策。
     """
 
     POSITIVE_KEYWORDS = [
@@ -1114,7 +1122,7 @@ class NewsAgent:
         "信用风险", "系统性风险"
     ]
 
-    SINA_NEWS_MAX_PAGES = 3
+    SINA_NEWS_MAX_PAGES = 1
 
     GLOBAL_NEWS_SOURCES = [
         ("stock_info_global_cls", "财联社", "财联社电报"),
@@ -1393,9 +1401,6 @@ class NewsAgent:
                     "content": ""
                 })
 
-                if len(rows) >= max_items * 2:
-                    break
-
             if len(rows) >= max_items:
                 break
 
@@ -1433,86 +1438,43 @@ class NewsAgent:
     def fetch_news(
         self,
         symbol: str,
-        max_items: int = 10,
+        max_items: int = NEWS_MAX_ITEMS,
         start_date: Optional[str] = None,
-        end_date: Optional[str] = None
+        end_date: Optional[str] = None,
+        use_llm: bool = False,
     ) -> pd.DataFrame:
         symbol = normalize_symbol(symbol)
         query_name = self.get_query_name(symbol)
 
-        frames = []
-
-        if start_date and end_date:
-            start_date, end_date = normalize_requested_date_range(start_date, end_date)
-
-        per_source_limit = max(4, max_items)
-
-        ak_news = self.fetch_akshare_news(
-            symbol,
-            max_items=per_source_limit,
-            start_date=start_date,
-            end_date=end_date,
-        )
-        if not ak_news.empty:
-            frames.append(ak_news)
-
-        for func_name, source_label, news_source_label in self.GLOBAL_NEWS_SOURCES:
-            global_news = self.fetch_filtered_global_news(
-                ak_func_name=func_name,
-                source_label=source_label,
-                news_source_label=news_source_label,
-                symbol=symbol,
-                query_name=query_name,
-                max_items=per_source_limit,
-            )
-            if not global_news.empty:
-                frames.append(global_news)
-
-        cjzc_news = self.fetch_cjzc_news(
-            symbol=symbol,
-            query_name=query_name,
-            max_items=3,
-        )
-        if not cjzc_news.empty:
-            frames.append(cjzc_news)
+        news_start, news_end = news_analysis_date_range(end_date)
 
         try:
-            sina_news = self.fetch_sina_news(
+            news = self.fetch_sina_news(
                 symbol,
-                max_items=per_source_limit,
-                start_date=start_date,
-                end_date=end_date,
+                max_items=max_items,
+                start_date=news_start,
+                end_date=news_end,
             )
-            if not sina_news.empty:
-                frames.append(sina_news)
         except Exception:
-            pass
+            news = pd.DataFrame()
 
-        if not frames:
+        if news.empty:
             return pd.DataFrame(columns=[
                 "title", "sentiment", "impact_score", "event_tags",
                 "source", "published", "news_source", "link"
             ])
 
-        news = pd.concat(frames, axis=0, ignore_index=True)
-
         news["title"] = news["title"].astype(str)
-        news["link"] = news["link"].astype(str)
-        news["title_key"] = news["title"].str.replace(r"\s+", "", regex=True).str.slice(0, 80)
-        news = news.drop_duplicates(subset=["title_key"], keep="first")
-        news = news.drop(columns=["title_key"])
-        news = news.head(max(max_items, 12)).reset_index(drop=True)
-        news = self.filter_news_by_date(news, start_date, end_date)
+        news = news.head(max_items).reset_index(drop=True)
 
-        scored = self.score_news(
+        return self.score_news(
             news,
             symbol=symbol,
             query_name=query_name,
-            start_date=start_date,
-            end_date=end_date
+            start_date=news_start,
+            end_date=news_end,
+            use_llm=use_llm,
         )
-
-        return scored
 
     def score_one_title(self, text: str) -> Tuple[str, float, str]:
         text = str(text)
@@ -1738,15 +1700,18 @@ class NewsAgent:
         symbol: Optional[str] = None,
         query_name: Optional[str] = None,
         start_date: Optional[str] = None,
-        end_date: Optional[str] = None
+        end_date: Optional[str] = None,
+        use_llm: bool = False,
     ) -> pd.DataFrame:
-        out = self.score_news_with_llm(
-            news=news,
-            symbol=normalize_symbol(symbol) if symbol else "",
-            query_name=query_name or "",
-            start_date=start_date,
-            end_date=end_date
-        )
+        out = None
+        if use_llm:
+            out = self.score_news_with_llm(
+                news=news,
+                symbol=normalize_symbol(symbol) if symbol else "",
+                query_name=query_name or "",
+                start_date=start_date,
+                end_date=end_date,
+            )
 
         if out is None:
             out = self.fallback_score_news(news)
@@ -1853,8 +1818,8 @@ def format_news_markdown(news: pd.DataFrame) -> str:
         return "暂无相关新闻。可勾选「结合相关新闻要点」后重新分析。"
 
     lines = [
-        "### 相关新闻",
-        "点击标题即可打开原文（无链接的条目仅展示文字）。",
+        f"### 相关新闻（近 {NEWS_LOOKBACK_DAYS} 天 · 新浪财经）",
+        "点击标题即可打开原文。",
         "",
     ]
 
@@ -2333,13 +2298,19 @@ def analyze_one_asset(
     }
 
     if use_news:
+        news_start, news_end = news_analysis_date_range(requested_end_date)
         news_df = NEWS_AGENT.fetch_news(
             symbol,
-            max_items=10,
-            start_date=requested_start_date,
-            end_date=requested_end_date
+            max_items=NEWS_MAX_ITEMS,
+            start_date=news_start,
+            end_date=news_end,
+            use_llm=False,
         )
         news_signal = NEWS_AGENT.aggregate_news_signal(news_df)
+        news_signal["news_summary"] = (
+            f"近{NEWS_LOOKBACK_DAYS}天新浪财经（{news_start}~{news_end}）共 {len(news_df)} 条。"
+            + str(news_signal.get("news_summary", ""))
+        )
 
     news_adjust = float(news_signal["news_score"]) * 10.0
     quantlab_row = load_quantlab_scores().get(symbol)
@@ -3514,8 +3485,8 @@ with gr.Blocks(title="A股/ETF 智能持仓助手") as demo:
             ## 新闻分析说明
 
             新闻模块不会直接决定买卖。  
-            数据来源包括：东方财富个股新闻、财联社、同花顺、新浪财经等（按股票名称/代码过滤）。  
-            新闻标题可直接点击跳转原文，无需单独复制链接。  
+            为加快「一键分析」，新闻仅抓取**新浪财经**，且只保留**近一周**标题。  
+            新闻标题可直接点击跳转原文。  
             它只会根据标题中的利好、利空、监管、业绩、资金流等关键词，对技术评分做有限调整。  
             新闻调整范围约为 -10 到 +10 分，避免单条新闻标题造成过度决策。
 
