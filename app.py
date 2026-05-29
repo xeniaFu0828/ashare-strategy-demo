@@ -2611,7 +2611,7 @@ with gr.Blocks(title="A股/ETF 智能持仓助手") as demo:
                 refresh_button = gr.Button("刷新推荐")
 
                 recommend_summary = gr.Markdown(label="推荐说明")
-                recommend_table = gr.Dataframe(label="候选推荐", height=360)
+                recommend_table = gr.Dataframe(label="候选推荐")
                 recommend_plot = gr.Plot(label="推荐评分")
                 recommend_state = gr.State(pd.DataFrame())
 
