@@ -1,0 +1,22 @@
+[
+  "ret_1",
+  "ret_5",
+  "ret_10",
+  "ret_20",
+  "ret_60",
+  "volatility_10",
+  "volatility_20",
+  "volatility_60",
+  "ma_gap_5",
+  "ma_gap_10",
+  "ma_gap_20",
+  "ma_gap_60",
+  "volume_ratio_20",
+  "amount_ratio_20",
+  "turnover_20",
+  "rsi_14",
+  "drawdown_60",
+  "drawdown_120",
+  "price_position_20",
+  "price_position_60"
+]

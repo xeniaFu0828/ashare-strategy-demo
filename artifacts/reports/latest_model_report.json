@@ -1,0 +1,16 @@
+{
+  "generated_at": "2026-05-29T23:49:05.576723+00:00",
+  "label": "target_rank_10",
+  "universe_size": 15,
+  "rows": 20028,
+  "selected_model": "hist_gradient_boosting",
+  "walk_forward": {
+    "passed": false,
+    "windows": 0,
+    "positive_windows": 0,
+    "mean_rank_ic": NaN,
+    "mean_daily_net": 0.0064593879050244205,
+    "mean_max_drawdown": -0.11368614906282479
+  },
+  "gate_passed": false
+}

@@ -91,7 +91,7 @@ class ModelAgent:
     ) -> Tuple[pd.DataFrame, pd.Series]:
         cols = [c for c in feature_columns if c in df.columns]
         frame = df[cols + [label_column]].dropna()
-        x = frame[cols]
+        x = frame[cols].replace([np.inf, -np.inf], np.nan).fillna(0.0)
         y = frame[label_column]
         return x, y
 
