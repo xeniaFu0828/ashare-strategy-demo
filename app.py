@@ -1,10 +1,13 @@
 import tempfile
 import traceback
 import os
+import json
+import re
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 from functools import lru_cache
 from pathlib import Path
 from typing import Dict, List, Tuple, Optional
@@ -43,6 +46,29 @@ MAX_ANALYSIS_WORKERS = max(1, env_int("ASHARE_MAX_WORKERS", 4))
 CACHE_TTL_SECONDS = max(0, env_int("ASHARE_CACHE_TTL_SECONDS", 6 * 60 * 60))
 CACHE_DIR = Path(os.getenv("ASHARE_CACHE_DIR", "/tmp/ashare_strategy_cache"))
 NEWS_TIMEOUT_SECONDS = max(2.0, env_float("ASHARE_NEWS_TIMEOUT_SECONDS", 6.0))
+DEFAULT_LOOKBACK_DAYS = max(1, env_int("ASHARE_DEFAULT_LOOKBACK_DAYS", 100))
+INDICATOR_WARMUP_DAYS = max(180, env_int("ASHARE_INDICATOR_WARMUP_DAYS", 320))
+NEWS_LLM_API_KEY = os.getenv("ASHARE_NEWS_LLM_API_KEY") or os.getenv("OPENAI_API_KEY", "")
+NEWS_LLM_URL = os.getenv("ASHARE_NEWS_LLM_URL", "https://api.openai.com/v1/chat/completions")
+NEWS_LLM_MODEL = os.getenv("ASHARE_NEWS_LLM_MODEL", "gpt-4o-mini")
+NEWS_LLM_TIMEOUT_SECONDS = max(3.0, env_float("ASHARE_NEWS_LLM_TIMEOUT_SECONDS", 8.0))
+
+
+def china_now() -> datetime:
+    try:
+        from zoneinfo import ZoneInfo
+
+        return datetime.now(ZoneInfo("Asia/Shanghai"))
+    except Exception:
+        return datetime.now()
+
+
+def default_end_date_text() -> str:
+    return china_now().strftime("%Y%m%d")
+
+
+def default_start_date_text() -> str:
+    return (china_now() - timedelta(days=DEFAULT_LOOKBACK_DAYS)).strftime("%Y%m%d")
 
 
 # ============================================================
@@ -102,15 +128,65 @@ def normalize_date(date_text: str) -> str:
     return text
 
 
-def validate_date_range(start_date: str, end_date: str, min_days: int = 180):
+def clamp_future_end_date(end_date: str) -> str:
+    end = pd.to_datetime(normalize_date(end_date), format="%Y%m%d")
+    today = pd.to_datetime(default_end_date_text(), format="%Y%m%d")
+
+    if end > today:
+        return today.strftime("%Y%m%d")
+
+    return end.strftime("%Y%m%d")
+
+
+def validate_date_range(start_date: str, end_date: str, min_days: int = 0):
     start = pd.to_datetime(normalize_date(start_date), format="%Y%m%d")
     end = pd.to_datetime(normalize_date(end_date), format="%Y%m%d")
 
-    if start >= end:
-        raise ValueError("开始日期必须早于结束日期。")
+    if start > end:
+        raise ValueError("开始日期不能晚于结束日期。")
 
-    if (end - start).days < min_days:
+    if min_days > 0 and (end - start).days < min_days:
         raise ValueError(f"日期区间太短，建议至少覆盖 {min_days} 个自然日。")
+
+
+def normalize_requested_date_range(start_date: str, end_date: str) -> Tuple[str, str]:
+    start_date = normalize_date(start_date)
+    end_date = clamp_future_end_date(end_date)
+    validate_date_range(start_date, end_date, min_days=0)
+    return start_date, end_date
+
+
+def warmup_start_date(start_date: str) -> str:
+    start = pd.to_datetime(normalize_date(start_date), format="%Y%m%d")
+    return (start - pd.Timedelta(days=INDICATOR_WARMUP_DAYS)).strftime("%Y%m%d")
+
+
+def date_for_news_query(date_text: str) -> str:
+    return pd.to_datetime(normalize_date(date_text), format="%Y%m%d").strftime("%Y-%m-%d")
+
+
+def next_date_for_news_query(date_text: str) -> str:
+    date_value = pd.to_datetime(normalize_date(date_text), format="%Y%m%d")
+    return (date_value + pd.Timedelta(days=1)).strftime("%Y-%m-%d")
+
+
+def display_signal_window(df: pd.DataFrame, start_date: str, end_date: str) -> pd.DataFrame:
+    if df is None or df.empty or "date" not in df.columns:
+        return df
+
+    start = pd.to_datetime(normalize_date(start_date), format="%Y%m%d")
+    end = pd.to_datetime(normalize_date(end_date), format="%Y%m%d")
+
+    window = df[(df["date"] >= start) & (df["date"] <= end)].copy()
+
+    if not window.empty:
+        return window
+
+    before_end = df[df["date"] <= end].copy()
+    if not before_end.empty:
+        return before_end.tail(30)
+
+    return df.tail(30).copy()
 
 
 def to_akshare_stock_symbol(symbol: str) -> str:
@@ -120,6 +196,10 @@ def to_akshare_stock_symbol(symbol: str) -> str:
         return f"sh{symbol}"
 
     return f"sz{symbol}"
+
+
+def to_sina_stock_symbol(symbol: str) -> str:
+    return to_akshare_stock_symbol(symbol)
 
 
 def is_probable_etf(symbol: str) -> bool:
@@ -384,7 +464,7 @@ def environment_diagnosis():
     test_url("test_huggingface_network", "https://huggingface.co")
     test_url("test_eastmoney_base", "https://push2his.eastmoney.com")
     test_url("test_sina_base", "https://finance.sina.com.cn")
-    test_url("test_google_news", "https://news.google.com")
+    test_url("test_sina_finance", "https://finance.sina.com.cn")
 
     return result
 
@@ -396,7 +476,7 @@ def environment_diagnosis():
 @dataclass
 class DataAgentConfig:
     retry_times: int = 2
-    min_rows: int = 80
+    min_rows: int = 1
     retry_backoff_seconds: float = 0.8
     cache_ttl_seconds: int = CACHE_TTL_SECONDS
     cache_dir: str = str(CACHE_DIR)
@@ -644,7 +724,7 @@ class DataAgent:
         end_date: str,
         adjust_label: str
     ) -> pd.DataFrame:
-        validate_date_range(start_date, end_date, min_days=180)
+        validate_date_range(start_date, end_date, min_days=0)
 
         symbol = normalize_symbol(symbol)
         start_date = normalize_date(start_date)
@@ -803,12 +883,11 @@ class NewsAgent:
     """
     新闻 Agent。
 
-    当前不依赖外部 LLM token。
     逻辑：
     1. 优先尝试 AKShare 个股新闻；
-    2. 再尝试 Google News RSS；
-    3. 用关键词规则打分；
-    4. 输出新闻面偏利好、偏利空或中性；
+    2. 再尝试新浪财经个股资讯；
+    3. 若配置 LLM，则一次性批量判断相关新闻相关度和利好/利空；
+    4. 未配置或调用失败时，用关键词规则回退；
     5. 新闻最多调整综合分 ±10，避免新闻标题噪声过度影响决策。
     """
 
@@ -844,6 +923,8 @@ class NewsAgent:
         "515180": "中证红利 ETF",
         "512100": "中证1000 ETF",
     }
+
+    SINA_NEWS_MAX_PAGES = 3
 
     STOCK_NAME_FALLBACK = {
         "600519": "贵州茅台",
@@ -887,12 +968,75 @@ class NewsAgent:
 
         return symbol
 
-    def fetch_google_news_rss(self, query: str, max_items: int = 8) -> pd.DataFrame:
+    def filter_news_by_date(
+        self,
+        news: pd.DataFrame,
+        start_date: Optional[str],
+        end_date: Optional[str]
+    ) -> pd.DataFrame:
+        if news is None or news.empty or not start_date or not end_date:
+            return news
+
+        out = news.copy()
+
+        if "published" not in out.columns:
+            return out.iloc[0:0].copy()
+
+        start = pd.Timestamp(
+            pd.to_datetime(normalize_date(start_date), format="%Y%m%d"),
+            tz="Asia/Shanghai"
+        ).tz_convert("UTC")
+        end = (
+            pd.Timestamp(
+                pd.to_datetime(normalize_date(end_date), format="%Y%m%d"),
+                tz="Asia/Shanghai"
+            ) + pd.Timedelta(days=1)
+        ).tz_convert("UTC")
+        published = out["published"].apply(self.parse_news_timestamp)
+
+        out = out[published.notna() & (published >= start) & (published < end)].copy()
+        return out.reset_index(drop=True)
+
+    def parse_news_timestamp(self, value) -> pd.Timestamp:
+        text = str(value or "").strip()
+
+        if not text:
+            return pd.NaT
+
+        try:
+            from email.utils import parsedate_to_datetime
+
+            dt = parsedate_to_datetime(text)
+            if dt is not None:
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=timezone.utc)
+                return pd.Timestamp(dt.astimezone(timezone.utc))
+        except Exception:
+            pass
+
+        parsed = pd.to_datetime(text, errors="coerce")
+
+        if pd.isna(parsed):
+            return pd.NaT
+
+        timestamp = pd.Timestamp(parsed)
+
+        if timestamp.tzinfo is None:
+            timestamp = timestamp.tz_localize("Asia/Shanghai")
+
+        return timestamp.tz_convert("UTC")
+
+    def fetch_sina_news(
+        self,
+        symbol: str,
+        max_items: int = 8,
+        start_date: Optional[str] = None,
+        end_date: Optional[str] = None
+    ) -> pd.DataFrame:
         import requests
 
-        q = urllib.parse.quote(f"{query} A股 股票 ETF")
-        url = f"https://news.google.com/rss/search?q={q}&hl=zh-CN&gl=CN&ceid=CN:zh-Hans"
-
+        symbol = normalize_symbol(symbol)
+        sina_symbol = to_sina_stock_symbol(symbol)
         headers = {
             "User-Agent": (
                 "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -901,36 +1045,72 @@ class NewsAgent:
             )
         }
 
-        response = requests.get(url, headers=headers, timeout=NEWS_TIMEOUT_SECONDS)
-        response.raise_for_status()
-
-        root = ET.fromstring(response.content)
-
         rows = []
+        seen_links = set()
 
-        for item in root.findall(".//item")[:max_items]:
-            title = item.findtext("title") or ""
-            link = item.findtext("link") or ""
-            pub_date = item.findtext("pubDate") or ""
-            source = ""
+        for page in range(1, self.SINA_NEWS_MAX_PAGES + 1):
+            if page == 1:
+                url = (
+                    "https://vip.stock.finance.sina.com.cn/corp/go.php/"
+                    f"vCB_AllNewsStock/symbol/{sina_symbol}.phtml"
+                )
+            else:
+                url = (
+                    "https://vip.stock.finance.sina.com.cn/corp/view/"
+                    f"vCB_AllNewsStock.php?symbol={sina_symbol}&Page={page}"
+                )
 
-            source_node = item.find("source")
-            if source_node is not None and source_node.text:
-                source = source_node.text
+            try:
+                response = requests.get(url, headers=headers, timeout=NEWS_TIMEOUT_SECONDS)
+                response.raise_for_status()
+                response.encoding = response.apparent_encoding or "gb2312"
+                text = response.text
+            except Exception:
+                continue
 
-            rows.append({
-                "title": html.unescape(title),
-                "source": html.unescape(source),
-                "published": pub_date,
-                "link": link,
-                "query": query,
-                "news_source": "Google News RSS",
-                "content": ""
-            })
+            pattern = (
+                r"(\d{4}-\d{2}-\d{2})\s*(?:&nbsp;|\s)+"
+                r"(\d{2}:\d{2})\s*(?:&nbsp;|\s)+"
+                r"<a[^>]+href=['\"]([^'\"]+)['\"][^>]*>(.*?)</a>"
+            )
 
-        return pd.DataFrame(rows)
+            for match in re.finditer(pattern, text, flags=re.I | re.S):
+                published = f"{match.group(1)} {match.group(2)}"
+                link = html.unescape(match.group(3).strip())
+                title = re.sub(r"<.*?>", "", match.group(4), flags=re.S)
+                title = html.unescape(title).strip()
 
-    def fetch_akshare_news(self, symbol: str, max_items: int = 8) -> pd.DataFrame:
+                if not title or not link or link in seen_links:
+                    continue
+
+                seen_links.add(link)
+                rows.append({
+                    "title": title,
+                    "source": "新浪财经",
+                    "published": published,
+                    "link": link,
+                    "query": sina_symbol,
+                    "news_source": "新浪财经个股资讯",
+                    "content": ""
+                })
+
+                if len(rows) >= max_items * 2:
+                    break
+
+            if len(rows) >= max_items:
+                break
+
+        news = pd.DataFrame(rows)
+        news = self.filter_news_by_date(news, start_date, end_date)
+        return news.head(max_items).reset_index(drop=True)
+
+    def fetch_akshare_news(
+        self,
+        symbol: str,
+        max_items: int = 8,
+        start_date: Optional[str] = None,
+        end_date: Optional[str] = None
+    ) -> pd.DataFrame:
         try:
             import akshare as ak
 
@@ -971,27 +1151,48 @@ class NewsAgent:
                     df[col] = ""
 
             df["query"] = normalize_symbol(symbol)
-            df["news_source"] = "AKShare stock_news_em"
+            df["news_source"] = "东方财富个股新闻(AKShare)"
 
-            return df[["title", "source", "published", "link", "query", "news_source", "content"]].head(max_items)
+            df = df[["title", "source", "published", "link", "query", "news_source", "content"]]
+            df = self.filter_news_by_date(df, start_date, end_date)
+            return df.head(max_items)
 
         except Exception:
             return pd.DataFrame()
 
-    def fetch_news(self, symbol: str, max_items: int = 10) -> pd.DataFrame:
+    def fetch_news(
+        self,
+        symbol: str,
+        max_items: int = 10,
+        start_date: Optional[str] = None,
+        end_date: Optional[str] = None
+    ) -> pd.DataFrame:
         symbol = normalize_symbol(symbol)
         query_name = self.get_query_name(symbol)
 
         frames = []
 
-        ak_news = self.fetch_akshare_news(symbol, max_items=max_items)
+        if start_date and end_date:
+            start_date, end_date = normalize_requested_date_range(start_date, end_date)
+
+        ak_news = self.fetch_akshare_news(
+            symbol,
+            max_items=max_items,
+            start_date=start_date,
+            end_date=end_date
+        )
         if not ak_news.empty:
             frames.append(ak_news)
 
         try:
-            rss_news = self.fetch_google_news_rss(query_name, max_items=max_items)
-            if not rss_news.empty:
-                frames.append(rss_news)
+            sina_news = self.fetch_sina_news(
+                symbol,
+                max_items=max_items,
+                start_date=start_date,
+                end_date=end_date
+            )
+            if not sina_news.empty:
+                frames.append(sina_news)
         except Exception:
             pass
 
@@ -1005,8 +1206,15 @@ class NewsAgent:
 
         news["title"] = news["title"].astype(str)
         news = news.drop_duplicates(subset=["title"]).head(max_items).reset_index(drop=True)
+        news = self.filter_news_by_date(news, start_date, end_date)
 
-        scored = self.score_news(news)
+        scored = self.score_news(
+            news,
+            symbol=symbol,
+            query_name=query_name,
+            start_date=start_date,
+            end_date=end_date
+        )
 
         return scored
 
@@ -1039,26 +1247,217 @@ class NewsAgent:
 
         return sentiment, score, "、".join(tags[:6])
 
-    def score_news(self, news: pd.DataFrame) -> pd.DataFrame:
+    def fallback_score_news(self, news: pd.DataFrame) -> pd.DataFrame:
         out = news.copy()
 
         sentiments = []
         scores = []
         tags = []
+        reasons = []
+        relevance_scores = []
 
         for title in out["title"].astype(str).tolist():
             sentiment, score, event_tags = self.score_one_title(title)
             sentiments.append(sentiment)
             scores.append(score)
             tags.append(event_tags)
+            reasons.append("关键词规则回退")
+            relevance_scores.append(0.75 if event_tags != "无明显关键词" else 0.5)
 
         out["sentiment"] = sentiments
         out["impact_score"] = scores
         out["event_tags"] = tags
+        out["reason"] = reasons
+        out["relevance_score"] = relevance_scores
+
+        return out
+
+    def llm_available(self) -> bool:
+        return bool(NEWS_LLM_API_KEY and NEWS_LLM_URL and NEWS_LLM_MODEL)
+
+    def score_news_with_llm(
+        self,
+        news: pd.DataFrame,
+        symbol: str,
+        query_name: str,
+        start_date: Optional[str],
+        end_date: Optional[str]
+    ) -> Optional[pd.DataFrame]:
+        if not self.llm_available() or news is None or news.empty:
+            return None
+
+        import requests
+
+        items = []
+
+        for idx, row in news.reset_index(drop=True).iterrows():
+            items.append({
+                "index": int(idx),
+                "title": str(row.get("title", ""))[:180],
+                "source": str(row.get("source", ""))[:60],
+                "published": str(row.get("published", ""))[:40],
+                "link": str(row.get("link", ""))[:220],
+            })
+
+        system_prompt = (
+            "你是谨慎的A股新闻分析员。只根据输入的新闻标题、来源、时间和链接判断，"
+            "不要补充外部事实，不要给投资建议。你需要同时判断新闻与该股票/ETF的相关度，"
+            "以及它对该标的短中期价格情绪的方向。"
+        )
+        user_prompt = {
+            "任务": "批量评估A股/ETF相关新闻",
+            "股票代码": symbol,
+            "股票名称或查询名": query_name,
+            "时间范围": {
+                "start": date_for_news_query(start_date) if start_date else "",
+                "end": date_for_news_query(end_date) if end_date else "",
+            },
+            "判定规则": [
+                "相关度relevance_score取0到1；只泛泛提到行业或其他公司时应降低相关度。",
+                "sentiment只能是偏利好、偏利空、中性。",
+                "impact_score取-1到1；不相关或影响不明确时接近0。",
+                "event_tags用2到5个中文短标签概括原因。",
+                "reason用一句中文解释，必须简短。",
+            ],
+            "输出格式": (
+                "只输出JSON数组。每项包含index、relevance_score、sentiment、"
+                "impact_score、event_tags、reason。不要输出Markdown。"
+            ),
+            "新闻": items,
+        }
+
+        try:
+            response = requests.post(
+                NEWS_LLM_URL,
+                headers={
+                    "Authorization": f"Bearer {NEWS_LLM_API_KEY}",
+                    "Content-Type": "application/json",
+                },
+                json={
+                    "model": NEWS_LLM_MODEL,
+                    "temperature": 0,
+                    "messages": [
+                        {"role": "system", "content": system_prompt},
+                        {
+                            "role": "user",
+                            "content": json.dumps(user_prompt, ensure_ascii=False),
+                        },
+                    ],
+                },
+                timeout=NEWS_LLM_TIMEOUT_SECONDS,
+            )
+            response.raise_for_status()
+            data = response.json()
+            content = data["choices"][0]["message"]["content"]
+            parsed = self.parse_llm_json(content)
+        except Exception:
+            return None
+
+        if not isinstance(parsed, list):
+            return None
+
+        out = news.reset_index(drop=True).copy()
+        result_by_index = {}
+
+        for item in parsed:
+            if not isinstance(item, dict) or "index" not in item:
+                continue
+
+            try:
+                result_by_index[int(item["index"])] = item
+            except Exception:
+                continue
+
+        if not result_by_index:
+            return None
+
+        sentiments = []
+        scores = []
+        tags = []
+        reasons = []
+        relevance_scores = []
+
+        for idx, row in out.iterrows():
+            item = result_by_index.get(int(idx), {})
+            sentiment = str(item.get("sentiment", "中性")).strip()
+
+            if sentiment not in {"偏利好", "偏利空", "中性"}:
+                sentiment = "中性"
+
+            relevance = safe_float(item.get("relevance_score"), 0.0)
+            relevance = float(np.clip(relevance, 0.0, 1.0))
+            score = safe_float(item.get("impact_score"), 0.0)
+            score = float(np.clip(score, -1.0, 1.0))
+
+            if relevance < 0.25:
+                sentiment = "中性"
+                score = 0.0
+
+            event_tags = item.get("event_tags", "")
+            if isinstance(event_tags, list):
+                event_tags = "、".join(str(tag) for tag in event_tags[:5])
+            else:
+                event_tags = str(event_tags)
+
+            reason = str(item.get("reason", "")).strip()
+
+            sentiments.append(sentiment)
+            scores.append(score)
+            tags.append(event_tags[:80] or "LLM判断")
+            reasons.append(reason[:120] or "LLM批量判断")
+            relevance_scores.append(relevance)
+
+        out["sentiment"] = sentiments
+        out["impact_score"] = scores
+        out["event_tags"] = tags
+        out["reason"] = reasons
+        out["relevance_score"] = relevance_scores
+
+        return out
+
+    def parse_llm_json(self, content: str):
+        text = str(content or "").strip()
+
+        if text.startswith("```"):
+            text = re.sub(r"^```(?:json)?", "", text, flags=re.I).strip()
+            text = re.sub(r"```$", "", text).strip()
+
+        try:
+            return json.loads(text)
+        except Exception:
+            pass
+
+        match = re.search(r"\[[\s\S]*\]", text)
+        if not match:
+            return None
+
+        try:
+            return json.loads(match.group(0))
+        except Exception:
+            return None
+
+    def score_news(
+        self,
+        news: pd.DataFrame,
+        symbol: Optional[str] = None,
+        query_name: Optional[str] = None,
+        start_date: Optional[str] = None,
+        end_date: Optional[str] = None
+    ) -> pd.DataFrame:
+        out = self.score_news_with_llm(
+            news=news,
+            symbol=normalize_symbol(symbol) if symbol else "",
+            query_name=query_name or "",
+            start_date=start_date,
+            end_date=end_date
+        )
+
+        if out is None:
+            out = self.fallback_score_news(news)
 
         display_cols = [
-            "title", "sentiment", "impact_score", "event_tags",
-            "source", "published", "news_source", "link"
+            "title", "sentiment", "impact_score", "relevance_score",
+            "event_tags", "reason", "source", "published", "news_source", "link"
         ]
 
         for col in display_cols:
@@ -1067,6 +1466,7 @@ class NewsAgent:
 
         out = out[display_cols].copy()
         out["impact_score"] = pd.to_numeric(out["impact_score"], errors="coerce").round(3)
+        out["relevance_score"] = pd.to_numeric(out["relevance_score"], errors="coerce").round(3)
 
         return out
 
@@ -1081,12 +1481,24 @@ class NewsAgent:
                 "neutral_count": 0,
             }
 
-        score = float(pd.to_numeric(news["impact_score"], errors="coerce").fillna(0.0).mean())
+        impact = pd.to_numeric(news["impact_score"], errors="coerce").fillna(0.0)
+        if "relevance_score" in news.columns:
+            relevance = pd.to_numeric(news["relevance_score"], errors="coerce").fillna(1.0)
+        else:
+            relevance = pd.Series(1.0, index=news.index)
+        relevance = relevance.clip(0.0, 1.0)
+
+        if float(relevance.sum()) > 0:
+            score = float((impact * relevance).sum() / relevance.sum())
+        else:
+            score = float(impact.mean())
+
         score = float(np.clip(score, -1.0, 1.0))
 
-        positive_count = int((news["sentiment"] == "偏利好").sum())
-        negative_count = int((news["sentiment"] == "偏利空").sum())
-        neutral_count = int((news["sentiment"] == "中性").sum())
+        relevant_mask = relevance >= 0.25
+        positive_count = int(((news["sentiment"] == "偏利好") & relevant_mask).sum())
+        negative_count = int(((news["sentiment"] == "偏利空") & relevant_mask).sum())
+        neutral_count = int(((news["sentiment"] == "中性") | ~relevant_mask).sum())
 
         if score > 0.12:
             label = "新闻面偏利好"
@@ -1096,13 +1508,29 @@ class NewsAgent:
             label = "新闻面中性"
 
         important = news.copy()
-        important["abs_score"] = pd.to_numeric(important["impact_score"], errors="coerce").abs()
+        if "relevance_score" in important.columns:
+            important_relevance = pd.to_numeric(
+                important["relevance_score"],
+                errors="coerce"
+            ).fillna(1.0)
+        else:
+            important_relevance = pd.Series(1.0, index=important.index)
+        important["abs_score"] = (
+            pd.to_numeric(important["impact_score"], errors="coerce").abs()
+            * important_relevance
+        )
         important = important.sort_values("abs_score", ascending=False).head(3)
 
         points = []
 
         for _, row in important.iterrows():
-            points.append(f"{row['sentiment']}：{row['title']}")
+            link = str(row.get("link", "") or "").strip()
+            reason = str(row.get("reason", "") or "").strip()
+            suffix = f"；理由：{reason}" if reason else ""
+            if link:
+                points.append(f"{row['sentiment']}：{row['title']}{suffix}（链接：{link}）")
+            else:
+                points.append(f"{row['sentiment']}：{row['title']}{suffix}")
 
         summary = "；".join(points) if points else "相关新闻没有明显方向性。"
 
@@ -1117,6 +1545,39 @@ class NewsAgent:
 
 
 NEWS_AGENT = NewsAgent()
+
+
+def format_news_display(news: pd.DataFrame) -> pd.DataFrame:
+    if news is None or news.empty:
+        return pd.DataFrame(columns=[
+            "标题", "情绪", "影响分", "相关度", "事件标签", "判断理由",
+            "来源", "发布时间", "数据源", "链接"
+        ])
+
+    rename_map = {
+        "title": "标题",
+        "sentiment": "情绪",
+        "impact_score": "影响分",
+        "relevance_score": "相关度",
+        "event_tags": "事件标签",
+        "reason": "判断理由",
+        "source": "来源",
+        "published": "发布时间",
+        "news_source": "数据源",
+        "link": "链接",
+    }
+
+    out = news.copy().rename(columns=rename_map)
+    cols = [
+        "标题", "情绪", "影响分", "相关度", "事件标签", "判断理由",
+        "来源", "发布时间", "数据源", "链接"
+    ]
+
+    for col in cols:
+        if col not in out.columns:
+            out[col] = ""
+
+    return out[cols].copy()
 
 
 # ============================================================
@@ -1387,17 +1848,28 @@ def analyze_one_asset(
     use_news: bool = True
 ) -> Tuple[Dict, pd.DataFrame, pd.DataFrame]:
     symbol = normalize_symbol(symbol)
+    requested_start_date, requested_end_date = normalize_requested_date_range(start_date, end_date)
+    fetch_start_date = warmup_start_date(requested_start_date)
 
-    raw_df = fetch_asset_daily(symbol, start_date, end_date, adjust_label)
+    raw_df = fetch_asset_daily(symbol, fetch_start_date, requested_end_date, adjust_label)
     signal_df = SIGNAL_AGENT.add_signals(raw_df)
+    metric_df = signal_df[
+        signal_df["date"] <= pd.to_datetime(requested_end_date, format="%Y%m%d")
+    ].copy()
+
+    if metric_df.empty:
+        raise ValueError(f"{symbol} 在所选结束日期前没有可用行情数据。")
+
+    display_df = display_signal_window(signal_df, requested_start_date, requested_end_date)
 
     asset_type = (
-        signal_df["asset_type"].iloc[-1]
-        if "asset_type" in signal_df.columns
+        metric_df["asset_type"].iloc[-1]
+        if "asset_type" in metric_df.columns
         else ("ETF" if is_probable_etf(symbol) else "股票")
     )
 
-    metrics = SIGNAL_AGENT.latest_metrics(signal_df)
+    metrics = SIGNAL_AGENT.latest_metrics(metric_df)
+    data_date = metric_df["date"].max().strftime("%Y-%m-%d")
 
     technical_score, score_parts = DECISION_AGENT.score_asset(
         metrics=metrics,
@@ -1416,7 +1888,12 @@ def analyze_one_asset(
     }
 
     if use_news:
-        news_df = NEWS_AGENT.fetch_news(symbol, max_items=10)
+        news_df = NEWS_AGENT.fetch_news(
+            symbol,
+            max_items=10,
+            start_date=requested_start_date,
+            end_date=requested_end_date
+        )
         news_signal = NEWS_AGENT.aggregate_news_signal(news_df)
 
     news_adjust = float(news_signal["news_score"]) * 10.0
@@ -1447,6 +1924,7 @@ def analyze_one_asset(
     row = {
         "代码": symbol,
         "类型": asset_type,
+        "数据日期": data_date,
         "当前价格": round(metrics.get("close", np.nan), 3),
         "技术评分": round(technical_score, 2),
         "新闻调整": round(news_adjust, 2),
@@ -1476,7 +1954,7 @@ def analyze_one_asset(
         "量能分": score_parts["volume_score"],
     }
 
-    return row, signal_df, news_df
+    return row, display_df, news_df
 
 
 def analyze_assets_concurrently(
@@ -1592,6 +2070,7 @@ def run_recommendation_pool(
     left_cols = [
         "代码",
         "类型",
+        "数据日期",
         "当前价格",
         "综合评分",
         "建议动作",
@@ -1607,6 +2086,7 @@ def run_recommendation_pool(
     summary = (
         f"推荐池：{pool_name}。风险偏好：{risk_preference}。"
         f"本次成功分析 {len(rows)} 个候选标的，展示前 {len(df_display)} 个。"
+        f"行情会自动采用所选结束日前可获取的最近交易日。"
     )
 
     fig = REPORT_AGENT.plot_score_bar(df)
@@ -1674,6 +2154,14 @@ def run_portfolio_assistant(
         overall_lines = []
         overall_lines.append("## 总体结论")
 
+        asof_pairs = []
+        if "数据日期" in decision_df.columns:
+            for _, item in decision_df[["代码", "数据日期"]].dropna().iterrows():
+                asof_pairs.append(f"{item['代码']}：{item['数据日期']}")
+
+        if asof_pairs:
+            overall_lines.append(f"本次按所选结束日前可获取的最近交易日分析：{', '.join(asof_pairs)}。")
+
         if total_suggested_weight > total_current_weight + 0.05:
             overall_lines.append("当前系统建议的目标仓位高于现有仓位，可以考虑分批增加，但不建议一次性满仓。")
         elif total_suggested_weight < total_current_weight - 0.05:
@@ -1716,6 +2204,7 @@ def run_portfolio_assistant(
         portfolio_cols = [
             "代码",
             "类型",
+            "数据日期",
             "技术评分",
             "新闻调整",
             "综合评分",
@@ -1749,13 +2238,14 @@ def run_portfolio_assistant(
 
         focus_df = detail_data[focus_symbol]
         focus_news = news_data.get(focus_symbol, pd.DataFrame())
+        focus_news_display = format_news_display(focus_news)
 
         price_fig = REPORT_AGENT.plot_price(focus_df, focus_symbol)
         score_fig = REPORT_AGENT.plot_score_bar(decision_df)
 
         csv_path = save_csv(decision_df)
 
-        return summary_md, decision_display, focus_news, price_fig, score_fig, csv_path
+        return summary_md, decision_display, focus_news_display, price_fig, score_fig, csv_path
 
     except Exception as e:
         print(traceback.format_exc())
@@ -1803,12 +2293,12 @@ with gr.Blocks(title="A股/ETF 智能持仓助手") as demo:
 
                 pool_start_date = gr.Textbox(
                     label="开始日期",
-                    value="20230101"
+                    value=default_start_date_text()
                 )
 
                 pool_end_date = gr.Textbox(
                     label="结束日期",
-                    value="20251231"
+                    value=default_end_date_text()
                 )
 
                 pool_adjust = gr.Dropdown(
@@ -1880,12 +2370,12 @@ with gr.Blocks(title="A股/ETF 智能持仓助手") as demo:
                 with gr.Row():
                     main_start_date = gr.Textbox(
                         label="开始日期",
-                        value="20230101"
+                        value=default_start_date_text()
                     )
 
                     main_end_date = gr.Textbox(
                         label="结束日期",
-                        value="20251231"
+                        value=default_end_date_text()
                     )
 
                     main_adjust = gr.Dropdown(
@@ -1941,12 +2431,12 @@ with gr.Blocks(title="A股/ETF 智能持仓助手") as demo:
 
             check_start_date = gr.Textbox(
                 label="开始日期",
-                value="20240101"
+                value=default_start_date_text()
             )
 
             check_end_date = gr.Textbox(
                 label="结束日期",
-                value="20241231"
+                value=default_end_date_text()
             )
 
             check_adjust = gr.Dropdown(
