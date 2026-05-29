@@ -1,0 +1,8 @@
+data_cache/raw/*.parquet
+data_cache/features/*.parquet
+data_cache/labels/*.parquet
+artifacts/models/*.pkl
+.venv/
+__pycache__/
+*.pyc
+.DS_Store

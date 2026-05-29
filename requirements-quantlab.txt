@@ -1,0 +1,5 @@
+# 本地 Quant Lab 训练依赖（Hugging Face Space 前台不必安装）
+-r requirements.txt
+scikit-learn>=1.5.0
+joblib>=1.4.0
+pyarrow>=17.0.0

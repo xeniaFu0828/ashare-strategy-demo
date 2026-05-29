@@ -1,0 +1,10 @@
+# LLM / 人工提出因子假设；Quant Lab 负责回测验证，通过后再纳入 feature_agent。
+- name: volume_breakout_20
+  description: 成交量突破20日均量，同时价格站上20日均线
+  formula: volume / mean(volume, 20) - 1
+  expected_effect: 捕捉资金关注度提升
+
+- name: low_vol_momentum
+  description: 中期上涨且波动率较低
+  formula: ret_20 - volatility_20
+  expected_effect: 过滤高波动追涨
