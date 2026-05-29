@@ -2734,44 +2734,6 @@ with gr.Blocks(title="A股/ETF 智能持仓助手") as demo:
                     ]
                 )
 
-                gr.Markdown("## 推荐解读")
-                recommend_chatbot = gr.Chatbot(
-                    label="免费解读助手",
-                    height=240,
-                )
-                recommend_chat_input = gr.Textbox(
-                    label="问问当前推荐结果",
-                    lines=2,
-                    placeholder="例如：为什么排第一？哪些风险最大？ETF和股票怎么搭配？"
-                )
-                recommend_chat_button = gr.Button("发送")
-
-                recommend_chat_button.click(
-                    fn=recommendation_chat,
-                    inputs=[
-                        recommend_chat_input,
-                        recommend_chatbot,
-                        recommend_state
-                    ],
-                    outputs=[
-                        recommend_chatbot,
-                        recommend_chat_input
-                    ]
-                )
-
-                recommend_chat_input.submit(
-                    fn=recommendation_chat,
-                    inputs=[
-                        recommend_chat_input,
-                        recommend_chatbot,
-                        recommend_state
-                    ],
-                    outputs=[
-                        recommend_chatbot,
-                        recommend_chat_input
-                    ]
-                )
-
             with gr.Column(scale=3):
                 gr.Markdown("## 右侧：自选股票/ETF、持仓与新闻分析")
 
@@ -2854,6 +2816,52 @@ with gr.Blocks(title="A股/ETF 智能持仓助手") as demo:
                     ]
                 )
 
+        gr.Markdown("## 推荐解读")
+        gr.Markdown(
+            "结合左侧候选推荐结果提问。对话框可拖拽右下角调整高度。"
+        )
+        recommend_chatbot = gr.Chatbot(
+            label="免费解读助手",
+            height=480,
+            min_height=360,
+            max_height=900,
+            resizable=True,
+        )
+        with gr.Row():
+            recommend_chat_input = gr.Textbox(
+                label="问问当前推荐结果",
+                lines=2,
+                scale=5,
+                placeholder="例如：为什么排第一？哪些风险最大？ETF和股票怎么搭配？",
+            )
+            recommend_chat_button = gr.Button("发送", scale=1, min_width=120)
+
+        recommend_chat_button.click(
+            fn=recommendation_chat,
+            inputs=[
+                recommend_chat_input,
+                recommend_chatbot,
+                recommend_state,
+            ],
+            outputs=[
+                recommend_chatbot,
+                recommend_chat_input,
+            ],
+        )
+
+        recommend_chat_input.submit(
+            fn=recommendation_chat,
+            inputs=[
+                recommend_chat_input,
+                recommend_chatbot,
+                recommend_state,
+            ],
+            outputs=[
+                recommend_chatbot,
+                recommend_chat_input,
+            ],
+        )
+
     with gr.Tab("数据源检查"):
         gr.Markdown("用于检查股票或 ETF 是否能通过 AKShare 获取数据。")
 
@@ -2913,10 +2921,11 @@ with gr.Blocks(title="A股/ETF 智能持仓助手") as demo:
             ## 如何使用
 
             1. 左侧可以刷新推荐池，查看系统当前认为值得关注的候选股票或 ETF。
-            2. 右侧输入你已经关注的股票/ETF代码。
-            3. 当前持仓不是必须填，但填了以后系统可以给出仓位调整建议。
-            4. 勾选“结合相关新闻要点”后，系统会尝试抓取相关新闻标题，并将新闻面作为辅助调整。
-            5. 点击“一键分析”后，查看总体结论、每个标的的操作建议和相关新闻要点。
+            2. 页面下方「推荐解读」可结合候选结果提问，对话框支持拖拽调整高度。
+            3. 右侧输入你已经关注的股票/ETF代码。
+            4. 当前持仓不是必须填，但填了以后系统可以给出仓位调整建议。
+            5. 勾选“结合相关新闻要点”后，系统会尝试抓取相关新闻标题，并将新闻面作为辅助调整。
+            6. 点击“一键分析”后，查看总体结论、每个标的的操作建议和相关新闻要点。
 
             ## 建议动作含义
 
