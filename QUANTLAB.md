@@ -1,6 +1,6 @@
 # Quant Lab v0.1
 
-本地量化实验层，与前台 `app.py` 分离。
+量化实验层，与前台 `app.py` 分离；可本地训练，也可用 Hugging Face Jobs 云端训练后把产物推回 Space。
 
 > **操作怎么点**：看 `使用教程.md`  
 > **目录什么意思**：看 `项目结构.md`
@@ -11,6 +11,7 @@
 app.py              → 给妈妈用的 Gradio 前台（只读 artifact）
 quantlab/           → 数据、因子、训练、walk-forward、注册
 scripts/            → 本地 CLI
+scripts/hf_job_train.py → Hugging Face Jobs 云端训练入口
 artifacts/          → 训练结果（可提交到 Space）
 data_cache/         → 本地行情缓存（不上传）
 ```

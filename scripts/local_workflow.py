@@ -275,17 +275,18 @@ def main() -> None:
     print(format_universe_summary(universe, pool or None))
     print(f"区间：{start_date} ~ {end_date}")
 
+    if args.download_only:
+        step_download(universe, start_date, end_date)
+        print("\n（--download-only：已跳过训练）")
+        step_space_guide(args.space_url, universe)
+        return
+
     if not args.skip_download and not args.skip_train:
         manifest = step_download(universe, start_date, end_date)
         failed = {item["symbol"] for item in manifest.get("failed", [])}
         if failed:
             universe = [sym for sym in universe if sym not in failed]
             print(f"  训练池已剔除下载失败标的，剩余 {len(universe)} 只")
-    elif args.download_only:
-        step_download(universe, start_date, end_date)
-        print("\n（--download-only：已跳过训练）")
-        step_space_guide(args.space_url, universe)
-        return
     elif args.skip_download:
         print("\n（跳过下载，使用 data_cache 已有缓存）")
 
