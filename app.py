@@ -70,15 +70,46 @@ FREE_CHAT_MODEL_FALLBACKS = [
     ).split(",")
     if m.strip()
 ]
+def is_hf_space_runtime() -> bool:
+    return bool(
+        os.getenv("SPACE_ID")
+        or os.getenv("SPACE_REPO_NAME")
+        or os.getenv("SYSTEM") == "spaces"
+    )
+
+
+def _read_hf_token_from_cache_files() -> str:
+    candidates = [
+        Path.home() / ".cache" / "huggingface" / "token",
+        Path.home() / ".huggingface" / "token",
+    ]
+    for path in candidates:
+        try:
+            if path.exists():
+                token = path.read_text(encoding="utf-8").strip()
+                if token:
+                    return token
+        except Exception:
+            continue
+    return ""
+
+
 def get_hf_token() -> str:
     for env_name in (
         "HF_TOKEN",
         "HUGGING_FACE_HUB_TOKEN",
         "HUGGINGFACEHUB_API_TOKEN",
+        "HF_API_TOKEN",
+        "HUB_TOKEN",
     ):
         token = os.getenv(env_name, "").strip()
         if token:
             return token
+
+    token = _read_hf_token_from_cache_files()
+    if token:
+        return token
+
     try:
         from huggingface_hub import get_token
 
@@ -109,7 +140,8 @@ def hf_free_chat_enabled() -> bool:
         return False
     if _ENABLE_HF_FREE_CHAT_RAW in {"1", "true", "yes", "on"}:
         return True
-    return bool(get_hf_token())
+    # Space 运行时即使用户未配 HF_TOKEN，也尝试 InferenceClient 内置鉴权
+    return bool(get_hf_token()) or is_hf_space_runtime()
 
 
 def extract_chat_completion_text(data: object) -> Optional[str]:
@@ -134,57 +166,68 @@ def call_hf_router_messages(
     max_tokens: int = 700,
     timeout_seconds: Optional[float] = None,
 ) -> Optional[str]:
-    token = get_hf_token()
-    if not token:
-        return None
-
     import requests
 
     timeout_seconds = timeout_seconds or max(NEWS_LLM_TIMEOUT_SECONDS, HF_CHAT_TIMEOUT_SECONDS)
+    token_candidates: List[Optional[str]] = []
+    seen = set()
 
-    try:
-        response = requests.post(
-            HF_ROUTER_CHAT_URL,
-            headers={
-                "Authorization": f"Bearer {token}",
-                "Content-Type": "application/json",
-            },
-            json={
-                "model": model_name,
-                "messages": messages,
-                "max_tokens": max_tokens,
-                "temperature": 0,
-            },
-            timeout=timeout_seconds,
-        )
-        if response.status_code in {503, 429}:
+    def _add_token(candidate: Optional[str]) -> None:
+        key = candidate or ""
+        if key in seen:
+            return
+        seen.add(key)
+        token_candidates.append(candidate)
+
+    explicit_token = get_hf_token()
+    if explicit_token:
+        _add_token(explicit_token)
+    if is_hf_space_runtime():
+        _add_token(None)
+
+    for token in token_candidates:
+        try:
+            from huggingface_hub import InferenceClient
+
+            client = InferenceClient(token=token, timeout=timeout_seconds)
+            completion = client.chat.completions.create(
+                model=model_name,
+                messages=messages,
+                max_tokens=max_tokens,
+                temperature=0,
+            )
+            choices = getattr(completion, "choices", None) or []
+            if choices:
+                message = getattr(choices[0], "message", None)
+                content = getattr(message, "content", None) if message is not None else None
+                if content:
+                    return str(content).strip()
+        except Exception:
             pass
-        else:
-            response.raise_for_status()
-            content = extract_chat_completion_text(response.json())
-            if content:
-                return content
-    except Exception:
-        pass
 
-    try:
-        from huggingface_hub import InferenceClient
-
-        client = InferenceClient(token=token, timeout=timeout_seconds)
-        completion = client.chat.completions.create(
-            model=model_name,
-            messages=messages,
-            max_tokens=max_tokens,
-            temperature=0,
-        )
-        choices = getattr(completion, "choices", None) or []
-        if choices:
-            message = getattr(choices[0], "message", None)
-            content = getattr(message, "content", None) if message is not None else None
-            if content:
-                return str(content).strip()
-    except Exception:
-        pass
+    if explicit_token:
+        try:
+            response = requests.post(
+                HF_ROUTER_CHAT_URL,
+                headers={
+                    "Authorization": f"Bearer {explicit_token}",
+                    "Content-Type": "application/json",
+                },
+                json={
+                    "model": model_name,
+                    "messages": messages,
+                    "max_tokens": max_tokens,
+                    "temperature": 0,
+                },
+                timeout=timeout_seconds,
+            )
+            if response.status_code not in {503, 429}:
+                response.raise_for_status()
+                content = extract_chat_completion_text(response.json())
+                if content:
+                    return content
+        except Exception:
+            pass
 
     return None
 
@@ -631,6 +674,7 @@ def environment_diagnosis():
     result["recommendation_chat"] = {
         "enabled": hf_free_chat_enabled(),
         "has_hf_token": bool(get_hf_token()),
+        "is_hf_space": is_hf_space_runtime(),
         "primary_model": FREE_CHAT_MODEL,
         "fallback_models": FREE_CHAT_MODEL_FALLBACKS,
         "router_url": HF_ROUTER_CHAT_URL,
@@ -639,9 +683,15 @@ def environment_diagnosis():
         "available": NEWS_AGENT.news_llm_available(),
         "hf_free_chat": hf_free_chat_enabled(),
         "has_hf_token": bool(get_hf_token()),
+        "is_hf_space": is_hf_space_runtime(),
         "has_external_api_key": NEWS_AGENT.news_llm_api_available(),
         "hf_models": NEWS_AGENT.news_hf_models(),
         "max_items_per_call": NEWS_LLM_MAX_ITEMS,
+        "setup_hint": (
+            "Space → Settings → Repository secrets → 新建 HF_TOKEN（需勾选 Inference）。"
+            if is_hf_space_runtime() and not get_hf_token()
+            else ""
+        ),
     }
 
     test_url("test_huggingface_network", "https://huggingface.co")
@@ -1985,11 +2035,23 @@ class NewsAgent:
         out = news.copy()
         token_ok = bool(get_hf_token())
         api_ok = self.news_llm_api_available()
+        on_space = is_hf_space_runtime()
+        if on_space and not token_ok and not api_ok:
+            setup = (
+                "请在 Space「Settings → Repository secrets」添加 HF_TOKEN"
+                "（hf.co/settings/tokens 创建，勾选 Inference 权限），"
+                "保存后重启 Space；或添加 ASHARE_NEWS_LLM_API_KEY 走外部 API。"
+            )
+        else:
+            setup = (
+                "可配置 HF_TOKEN 或 ASHARE_NEWS_LLM_API_KEY。"
+            )
         reason = (
             "LLM 新闻评分暂不可用。"
             f" HF_TOKEN={'有' if token_ok else '无'}，"
-            f" ASHARE_NEWS_LLM_API_KEY={'有' if api_ok else '无'}。"
-            " Space 一般自带 HF_TOKEN；也可在 Secrets 添加 ASHARE_NEWS_LLM_API_KEY。"
+            f" ASHARE_NEWS_LLM_API_KEY={'有' if api_ok else '无'}，"
+            f" Space运行={'是' if on_space else '否'}。"
+            f" {setup}"
         )
         out["sentiment"] = "中性"
         out["impact_score"] = 0.0
@@ -2461,43 +2523,225 @@ DECISION_AGENT = DecisionAgent()
 # ============================================================
 
 class ReportAgent:
+    PLOTLY_LAYOUT = dict(
+        template="plotly_white",
+        hovermode="x unified",
+        dragmode="zoom",
+        height=560,
+        margin=dict(l=48, r=24, t=56, b=40),
+        legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1),
+    )
+
+    @staticmethod
+    def _prepare_chart_df(df: pd.DataFrame) -> pd.DataFrame:
+        if df is None or df.empty:
+            return pd.DataFrame()
+
+        out = df.copy()
+        out["date"] = pd.to_datetime(out["date"], errors="coerce")
+        for col in ("open", "high", "low", "close", "volume"):
+            if col in out.columns:
+                out[col] = pd.to_numeric(out[col], errors="coerce")
+
+        out = out.dropna(subset=["date", "close"]).sort_values("date")
+        for col in ("open", "high", "low"):
+            if col not in out.columns:
+                out[col] = out["close"]
+            else:
+                out[col] = out[col].fillna(out["close"])
+        return out
+
+    def _plotly_empty(self, message: str):
+        import plotly.graph_objects as go
+
+        fig = go.Figure()
+        fig.add_annotation(
+            text=message,
+            xref="paper",
+            yref="paper",
+            x=0.5,
+            y=0.5,
+            showarrow=False,
+            font=dict(size=16),
+        )
+        fig.update_layout(**self.PLOTLY_LAYOUT)
+        return fig
+
     def plot_price(self, df: pd.DataFrame, symbol: str):
+        chart_df = self._prepare_chart_df(df)
+        if chart_df.empty:
+            try:
+                return self._plotly_empty("暂无行情数据")
+            except Exception:
+                return self._plot_price_matplotlib(df, symbol)
+
+        try:
+            return self._plot_price_plotly(chart_df, symbol)
+        except Exception:
+            return self._plot_price_matplotlib(chart_df, symbol)
+
+    def _plot_price_plotly(self, df: pd.DataFrame, symbol: str):
+        import plotly.graph_objects as go
+        from plotly.subplots import make_subplots
+
+        profile = SYMBOL_PROFILE.get_profile(symbol)
+        title = f"{profile.get('名称', symbol)} ({symbol}) K线图"
+
+        fig = make_subplots(
+            rows=2,
+            cols=1,
+            shared_xaxes=True,
+            vertical_spacing=0.04,
+            row_heights=[0.72, 0.28],
+            subplot_titles=(title, "成交量"),
+        )
+
+        fig.add_trace(
+            go.Candlestick(
+                x=df["date"],
+                open=df["open"],
+                high=df["high"],
+                low=df["low"],
+                close=df["close"],
+                name="K线",
+                increasing_line_color="#ef5350",
+                increasing_fillcolor="#ef5350",
+                decreasing_line_color="#26a69a",
+                decreasing_fillcolor="#26a69a",
+            ),
+            row=1,
+            col=1,
+        )
+
+        for window, color in ((20, "#ff9800"), (60, "#5c6bc0")):
+            col_name = f"ma_{window}"
+            if col_name in df.columns:
+                fig.add_trace(
+                    go.Scatter(
+                        x=df["date"],
+                        y=df[col_name],
+                        mode="lines",
+                        name=f"MA{window}",
+                        line=dict(width=1.2, color=color),
+                    ),
+                    row=1,
+                    col=1,
+                )
+
+        if "volume" in df.columns and df["volume"].notna().any():
+            vol_colors = np.where(
+                df["close"].values >= df["open"].values,
+                "rgba(239,83,80,0.65)",
+                "rgba(38,166,154,0.65)",
+            )
+            fig.add_trace(
+                go.Bar(
+                    x=df["date"],
+                    y=df["volume"],
+                    name="成交量",
+                    marker_color=vol_colors,
+                    showlegend=False,
+                ),
+                row=2,
+                col=1,
+            )
+
+        fig.update_layout(**self.PLOTLY_LAYOUT)
+        fig.update_layout(xaxis_rangeslider_visible=False)
+        fig.update_xaxes(
+            rangeslider_visible=False,
+            showspikes=True,
+            spikemode="across",
+            spikesnap="cursor",
+            row=1,
+            col=1,
+        )
+        fig.update_xaxes(rangeslider_visible=False, row=2, col=1)
+        fig.update_yaxes(title_text="价格", row=1, col=1)
+        fig.update_yaxes(title_text="成交量", row=2, col=1)
+        fig.update_layout(
+            modebar_add=[
+                "zoomIn2d",
+                "zoomOut2d",
+                "autoScale2d",
+                "resetScale2d",
+                "pan2d",
+            ],
+        )
+        return fig
+
+    def _plot_price_matplotlib(self, df: pd.DataFrame, symbol: str):
         fig, ax = plt.subplots(figsize=(10, 4))
+        if df is None or df.empty:
+            ax.text(0.5, 0.5, "暂无行情数据", ha="center", va="center")
+            return fig
 
-        ax.plot(df["date"], df["close"], label="Close")
-
+        ax.plot(df["date"], df["close"], label="收盘")
         if "ma_20" in df.columns:
             ax.plot(df["date"], df["ma_20"], label="MA20")
-
         if "ma_60" in df.columns:
             ax.plot(df["date"], df["ma_60"], label="MA60")
-
-        ax.set_title(f"{symbol} Price Trend")
-        ax.set_xlabel("Date")
-        ax.set_ylabel("Price")
+        ax.set_title(f"{symbol} 走势")
         ax.grid(True)
         ax.legend()
         fig.tight_layout()
-
         return fig
 
     def plot_score_bar(self, decision_df: pd.DataFrame):
-        fig, ax = plt.subplots(figsize=(8, 4))
-
-        if decision_df.empty or "综合评分" not in decision_df.columns:
-            ax.text(0.5, 0.5, "No data", ha="center", va="center")
-            return fig
+        if decision_df is None or decision_df.empty or "综合评分" not in decision_df.columns:
+            try:
+                return self._plotly_empty("暂无评分数据")
+            except Exception:
+                fig, ax = plt.subplots(figsize=(8, 4))
+                ax.text(0.5, 0.5, "暂无数据", ha="center", va="center")
+                return fig
 
         data = decision_df.copy()
         data["综合评分"] = pd.to_numeric(data["综合评分"], errors="coerce")
         data = data.dropna(subset=["综合评分"]).sort_values("综合评分", ascending=True)
 
-        ax.barh(data["代码"], data["综合评分"])
-        ax.set_title("Candidate Score")
-        ax.set_xlabel("Score")
-        ax.grid(True, axis="x")
-        fig.tight_layout()
+        if data.empty:
+            return self._plotly_empty("暂无评分数据")
 
+        try:
+            return self._plot_score_bar_plotly(data)
+        except Exception:
+            fig, ax = plt.subplots(figsize=(8, 4))
+            ax.barh(data["代码"], data["综合评分"])
+            ax.set_title("综合评分")
+            ax.grid(True, axis="x")
+            fig.tight_layout()
+            return fig
+
+    def _plot_score_bar_plotly(self, data: pd.DataFrame):
+        import plotly.graph_objects as go
+
+        labels = data["名称"].fillna(data["代码"]).astype(str) if "名称" in data.columns else data["代码"].astype(str)
+        y_labels = [
+            f"{code} {name}".strip()
+            for code, name in zip(data["代码"].astype(str), labels)
+        ]
+
+        fig = go.Figure(
+            go.Bar(
+                x=data["综合评分"],
+                y=y_labels,
+                orientation="h",
+                marker_color=data["综合评分"],
+                marker_colorscale="RdYlGn",
+                text=data["综合评分"].round(1),
+                textposition="outside",
+                hovertemplate="%{y}<br>评分: %{x:.1f}<extra></extra>",
+            )
+        )
+        fig.update_layout(
+            title="候选综合评分（可拖拽缩放）",
+            template="plotly_white",
+            height=max(320, 44 * len(data) + 80),
+            margin=dict(l=140, r=40, t=48, b=32),
+            dragmode="zoom",
+            xaxis_title="综合评分",
+        )
         return fig
 
 
@@ -3564,7 +3808,7 @@ with gr.Blocks(title="A股/ETF 智能持仓助手") as demo:
 
                 recommend_summary = gr.Markdown(label="推荐说明")
                 recommend_table = gr.Dataframe(label="候选推荐")
-                recommend_plot = gr.Plot(label="推荐评分")
+                recommend_plot = gr.Plot(label="推荐评分（可拖拽、滚轮缩放）")
                 recommend_state = gr.State(pd.DataFrame())
 
                 refresh_button.click(
@@ -3644,8 +3888,10 @@ with gr.Blocks(title="A股/ETF 智能持仓助手") as demo:
                     label="重点标的相关新闻要点",
                     value="分析完成后，这里会显示可点击标题跳转的新闻列表。",
                 )
-                focus_price_plot = gr.Plot(label="重点标的走势图")
-                portfolio_score_plot = gr.Plot(label="组合评分图")
+                focus_price_plot = gr.Plot(
+                    label="重点标的 K 线图（蜡烛图，可拖拽缩放）",
+                )
+                portfolio_score_plot = gr.Plot(label="组合评分图（可交互）")
                 decision_file = gr.File(label="下载分析结果 CSV")
 
                 analyze_button.click(
