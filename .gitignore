@@ -1,8 +1,39 @@
+# --- Python / 本地环境 ---
+.venv/
+venv/
+__pycache__/
+*.pyc
+*.pyo
+.Python
+*.egg-info/
+dist/
+build/
+
+# --- 系统 ---
+.DS_Store
+Thumbs.db
+*~
+
+# macOS / 云盘重复副本（复制到同目录时自动生成的「xxx 2」）
+* 2
+* 2.*
+* 2/
+
+# --- 本地数据缓存（不上传）---
 data_cache/raw/*.parquet
 data_cache/features/*.parquet
 data_cache/labels/*.parquet
+data_cache/**/*.json
+!data_cache/**/.gitkeep
+
+# --- 训练产物（大文件不上传；评分表等由 git 显式跟踪）---
 artifacts/models/*.pkl
-.venv/
-__pycache__/
-*.pyc
-.DS_Store
+artifacts/models/*.joblib
+
+# --- 个人自选（每人不同）---
+experiments/my_watchlist.txt
+
+# --- IDE ---
+.idea/
+.vscode/
+*.swp

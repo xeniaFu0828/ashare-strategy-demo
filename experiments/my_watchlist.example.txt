@@ -1,0 +1,9 @@
+# 自选列表示例：复制为 my_watchlist.txt 后使用
+#   python scripts/local_workflow.py --watchlist experiments/my_watchlist.txt --push
+#
+# 每行一个代码；可加 # 注释。支持「代码,仓位」仅取代码部分。
+
+600519
+300750
+510300,30
+159915

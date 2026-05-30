@@ -2,6 +2,9 @@
 
 本地量化实验层，与前台 `app.py` 分离。
 
+> **操作怎么点**：看 `使用教程.md`  
+> **目录什么意思**：看 `项目结构.md`
+
 ## 架构
 
 ```text
@@ -12,7 +15,42 @@ artifacts/          → 训练结果（可提交到 Space）
 data_cache/         → 本地行情缓存（不上传）
 ```
 
-## 本地训练（三步）
+## 本地端到端工作流（推荐）
+
+一条命令完成：**选股/方向 → 下载 → 训练 → 推送 Space → 提示线上一键分析**。
+
+```bash
+# 首次环境
+bash scripts/run_local_flow.sh --list-pools          # 查看可选方向
+bash scripts/run_local_flow.sh --interactive --push  # 交互选股 + 全流程 + 推送
+
+# 指定方向（experiments/universe_presets.yaml）
+bash scripts/run_local_flow.sh --pool 宽基ETF --push
+
+# 指定看好的代码
+bash scripts/run_local_flow.sh --symbols 600519,510300,159915 --push
+
+# 自选文件（复制 experiments/my_watchlist.example.txt 为 my_watchlist.txt）
+bash scripts/run_local_flow.sh --watchlist experiments/my_watchlist.txt --push
+```
+
+推送完成后，打开 Space 按脚本末尾提示填入同样代码，点 **一键分析** 与 **推荐解读**。
+
+| 参数 | 说明 |
+|------|------|
+| `--pool` | 方向预设，如 `宽基ETF`、`混合候选` |
+| `--symbols` | 逗号分隔代码，可与 `--pool` 合并 |
+| `--watchlist` | 每行一个代码的文本文件 |
+| `--download-only` | 只拉行情到 `data_cache/` |
+| `--skip-download` | 用已有缓存，直接训练 |
+| `--push` | `git commit` + `push origin main` |
+| `--dry-run` | 只打印 git 命令不执行 |
+
+自定义方向：编辑 `experiments/universe_presets.yaml`。
+
+---
+
+## 本地训练（分步，可选）
 
 ### 1. 一次性环境准备
 

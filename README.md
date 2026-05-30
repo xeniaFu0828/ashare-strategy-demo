@@ -10,4 +10,7 @@ pinned: false
 python_version: 3.13
 ---
 
-Check out the configuration reference at https://huggingface.co/docs/hub/spaces-config-reference
+Gradio 前台：一键分析、新闻 LLM、推荐解读。模型分来自仓库内 `artifacts/scores/latest_scores.csv`（本机 Quant Lab 训练后 push）。
+
+- 本机训练与推送：见仓库内 `使用教程.md`
+- 目录说明：`项目结构.md`
