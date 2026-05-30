@@ -54,7 +54,8 @@ NEWS_LLM_API_KEY = os.getenv("ASHARE_NEWS_LLM_API_KEY", "").strip()
 NEWS_LLM_URL = os.getenv("ASHARE_NEWS_LLM_URL", "https://api.openai.com/v1/chat/completions")
 NEWS_LLM_MODEL = os.getenv("ASHARE_NEWS_LLM_MODEL", "gpt-4o-mini")
 NEWS_LLM_TIMEOUT_SECONDS = max(10.0, env_float("ASHARE_NEWS_LLM_TIMEOUT_SECONDS", 35.0))
-NEWS_LLM_MAX_ITEMS = max(3, env_int("ASHARE_NEWS_LLM_MAX_ITEMS", 5))
+NEWS_LLM_BATCH_SIZE = max(3, env_int("ASHARE_NEWS_LLM_MAX_ITEMS", 8))
+NEWS_LLM_MAX_ITEMS = NEWS_LLM_BATCH_SIZE  # 兼容旧环境变量名
 TOP_STOCKS_API_URL = os.getenv(
     "ASHARE_TOP_STOCKS_API_URL",
     "https://hujka-a-share-top-stocks-api.hf.space/api/top_stocks",
@@ -877,7 +878,8 @@ def environment_diagnosis():
         "is_hf_space": is_hf_space_runtime(),
         "has_external_api_key": NEWS_AGENT.news_llm_api_available(),
         "hf_models": hf_chat_model_candidates(news=True)[:8],
-        "max_items_per_call": NEWS_LLM_MAX_ITEMS,
+        "batch_size_per_call": NEWS_LLM_BATCH_SIZE,
+        "scores_all_fetched_news": True,
         "last_error": get_hf_llm_last_error(),
         "setup_hint": (
             "Space → Settings → Repository secrets → 新建 HF_TOKEN（需勾选 Inference）。"
@@ -1629,7 +1631,7 @@ class NewsAgent:
     逻辑：
     1. 东方财富个股新闻（AKShare）+ 新浪财经个股页（HTML，最多 2 页）；
     2. 只保留近两周新闻（默认 14 天）；
-    3. 仅用 LLM 批量打分（OpenAI 兼容 API 或 Hugging Face Router），不使用关键词规则；
+    3. 抓取到的每条新闻均分批送入 LLM 评分（OpenAI 兼容 API 或 Hugging Face Router），不使用关键词规则；
     4. 新闻最多调整综合分 ±10，避免新闻标题噪声过度影响决策。
     """
 
@@ -2092,6 +2094,9 @@ class NewsAgent:
     def news_hf_models(self) -> List[str]:
         return hf_chat_model_candidates(news=True)
 
+    def _llm_max_tokens_for_batch(self, batch_len: int) -> int:
+        return int(min(2400, max(700, 180 * batch_len + 320)))
+
     def _build_news_llm_prompt(
         self,
         news: pd.DataFrame,
@@ -2101,7 +2106,7 @@ class NewsAgent:
         end_date: Optional[str],
     ) -> Tuple[str, str]:
         items = []
-        for idx, row in news.reset_index(drop=True).head(NEWS_LLM_MAX_ITEMS).iterrows():
+        for idx, row in news.reset_index(drop=True).iterrows():
             items.append({
                 "index": int(idx),
                 "title": str(row.get("title", ""))[:180],
@@ -2196,22 +2201,65 @@ class NewsAgent:
         out["relevance_score"] = relevance_scores
         return out
 
-    def score_news_with_llm(
+    def _prepare_news_for_scoring(self, news: pd.DataFrame) -> pd.DataFrame:
+        full = news.reset_index(drop=True).copy()
+        for col in ("sentiment", "impact_score", "relevance_score", "event_tags", "reason"):
+            if col not in full.columns:
+                full[col] = ""
+        return full
+
+    def _write_batch_scores(
         self,
-        news: pd.DataFrame,
+        full: pd.DataFrame,
+        scored_batch: pd.DataFrame,
+        offset: int,
+    ) -> None:
+        score_cols = ["sentiment", "impact_score", "relevance_score", "event_tags", "reason"]
+        for local_i in range(len(scored_batch)):
+            global_i = offset + local_i
+            if global_i >= len(full):
+                break
+            for col in score_cols:
+                if col in scored_batch.columns:
+                    full.at[global_i, col] = scored_batch.iloc[local_i][col]
+
+    def _row_has_llm_score(self, row: pd.Series) -> bool:
+        tags = str(row.get("event_tags", "")).strip()
+        reason = str(row.get("reason", "")).strip()
+        if tags in {"", "未送入LLM", "待LLM评分"}:
+            return False
+        if "仅前几条" in reason or "LLM 新闻评分暂不可用" in reason:
+            return False
+        return True
+
+    def _mark_unscored_news_rows(self, full: pd.DataFrame, detail: str) -> pd.DataFrame:
+        for idx in range(len(full)):
+            if self._row_has_llm_score(full.iloc[idx]):
+                continue
+            full.at[idx, "sentiment"] = "中性"
+            full.at[idx, "impact_score"] = 0.0
+            full.at[idx, "relevance_score"] = 0.0
+            full.at[idx, "event_tags"] = "待LLM评分"
+            full.at[idx, "reason"] = detail
+        return full
+
+    def _score_one_news_batch_openai(
+        self,
+        batch: pd.DataFrame,
         symbol: str,
         query_name: str,
         start_date: Optional[str],
-        end_date: Optional[str]
+        end_date: Optional[str],
     ) -> Optional[pd.DataFrame]:
-        if not self.news_llm_api_available() or news is None or news.empty:
+        if not self.news_llm_api_available() or batch is None or batch.empty:
             return None
 
         import requests
 
         system_prompt, user_content = self._build_news_llm_prompt(
-            news, symbol, query_name, start_date, end_date
+            batch, symbol, query_name, start_date, end_date
         )
+        max_tokens = self._llm_max_tokens_for_batch(len(batch))
 
         try:
             response = requests.post(
@@ -2227,30 +2275,28 @@ class NewsAgent:
                         {"role": "system", "content": system_prompt},
                         {"role": "user", "content": user_content},
                     ],
+                    "max_tokens": max_tokens,
                 },
                 timeout=NEWS_LLM_TIMEOUT_SECONDS,
             )
             response.raise_for_status()
             content = response.json()["choices"][0]["message"]["content"]
-            prompt_news = news.reset_index(drop=True).head(NEWS_LLM_MAX_ITEMS).copy()
-            scored = self._apply_llm_news_scores(prompt_news, self.parse_llm_json(content))
-            if scored is not None:
-                return self._merge_news_llm_scores(news, scored)
+            return self._apply_llm_news_scores(batch.reset_index(drop=True), self.parse_llm_json(content))
         except Exception:
             return None
 
-    def score_news_with_hf_router(
+    def _score_one_news_batch_hf(
         self,
-        news: pd.DataFrame,
+        batch: pd.DataFrame,
         symbol: str,
         query_name: str,
         start_date: Optional[str],
         end_date: Optional[str],
     ) -> Optional[pd.DataFrame]:
-        if not hf_free_chat_enabled() or news is None or news.empty:
+        if not hf_free_chat_enabled() or batch is None or batch.empty:
             return None
 
-        prompt_news = news.reset_index(drop=True).head(NEWS_LLM_MAX_ITEMS).copy()
+        prompt_news = batch.reset_index(drop=True).copy()
         system_prompt, user_content = self._build_news_llm_prompt(
             prompt_news, symbol, query_name, start_date, end_date
         )
@@ -2258,20 +2304,20 @@ class NewsAgent:
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": user_content},
         ]
+        max_tokens = self._llm_max_tokens_for_batch(len(prompt_news))
 
         for model_name in self.news_hf_models():
             content = call_hf_router_messages(
                 messages=messages,
                 model_name=model_name,
-                max_tokens=900,
+                max_tokens=max_tokens,
             )
             if not content:
                 continue
 
-            parsed = self.parse_llm_json(content)
-            scored = self._apply_llm_news_scores(prompt_news, parsed)
+            scored = self._apply_llm_news_scores(prompt_news, self.parse_llm_json(content))
             if scored is not None:
-                return self._merge_news_llm_scores(news, scored)
+                return scored
 
             set_hf_llm_last_error(
                 f"{model_name}: 模型有回复但 JSON 解析失败，预览：{content[:100]}"
@@ -2287,34 +2333,117 @@ class NewsAgent:
                     },
                 ],
                 model_name=model_name,
-                max_tokens=900,
+                max_tokens=max_tokens,
             )
             if content_retry:
                 scored = self._apply_llm_news_scores(prompt_news, self.parse_llm_json(content_retry))
                 if scored is not None:
-                    return self._merge_news_llm_scores(news, scored)
+                    return scored
 
         return None
 
-    def _merge_news_llm_scores(self, news: pd.DataFrame, scored_subset: pd.DataFrame) -> pd.DataFrame:
-        full = news.reset_index(drop=True).copy()
-        subset = scored_subset.reset_index(drop=True)
-        score_cols = ["sentiment", "impact_score", "relevance_score", "event_tags", "reason"]
+    def _score_all_news_with_llm(
+        self,
+        news: pd.DataFrame,
+        symbol: str,
+        query_name: str,
+        start_date: Optional[str],
+        end_date: Optional[str],
+        *,
+        prefer_hf: bool,
+    ) -> Optional[pd.DataFrame]:
+        if news is None or news.empty:
+            return None
 
-        for col in score_cols:
-            if col not in full.columns:
-                full[col] = ""
-            full.loc[: len(subset) - 1, col] = subset[col].values
+        full = self._prepare_news_for_scoring(news)
+        batch_size = NEWS_LLM_BATCH_SIZE
+        scored_any = False
 
-        if len(subset) < len(full):
-            for idx in range(len(subset), len(full)):
-                full.at[idx, "sentiment"] = "中性"
-                full.at[idx, "impact_score"] = 0.0
-                full.at[idx, "relevance_score"] = 0.0
-                full.at[idx, "event_tags"] = "未送入LLM"
-                full.at[idx, "reason"] = "仅前几条新闻做了 LLM 批量评分"
+        for offset in range(0, len(full), batch_size):
+            batch = full.iloc[offset: offset + batch_size]
+            scored_batch = None
 
+            if prefer_hf and hf_free_chat_enabled():
+                scored_batch = self._score_one_news_batch_hf(
+                    batch, symbol, query_name, start_date, end_date
+                )
+            if scored_batch is None and self.news_llm_api_available():
+                scored_batch = self._score_one_news_batch_openai(
+                    batch, symbol, query_name, start_date, end_date
+                )
+            if scored_batch is None and (not prefer_hf) and hf_free_chat_enabled():
+                scored_batch = self._score_one_news_batch_hf(
+                    batch, symbol, query_name, start_date, end_date
+                )
+
+            if scored_batch is not None:
+                self._write_batch_scores(full, scored_batch, offset)
+                scored_any = True
+
+        unscored_indices = [
+            idx for idx in range(len(full)) if not self._row_has_llm_score(full.iloc[idx])
+        ]
+        if unscored_indices:
+            for offset in range(0, len(unscored_indices), batch_size):
+                idx_slice = unscored_indices[offset: offset + batch_size]
+                batch = full.iloc[idx_slice].copy()
+                scored_batch = None
+                if self.news_llm_api_available():
+                    scored_batch = self._score_one_news_batch_openai(
+                        batch, symbol, query_name, start_date, end_date
+                    )
+                if scored_batch is None and hf_free_chat_enabled():
+                    scored_batch = self._score_one_news_batch_hf(
+                        batch, symbol, query_name, start_date, end_date
+                    )
+                if scored_batch is not None:
+                    for local_i, global_i in enumerate(idx_slice):
+                        self._write_batch_scores(
+                            full,
+                            scored_batch.iloc[local_i: local_i + 1],
+                            global_i,
+                        )
+                    scored_any = True
+
+        if not scored_any:
+            return None
+
+        if not all(self._row_has_llm_score(full.iloc[idx]) for idx in range(len(full))):
+            full = self._mark_unscored_news_rows(
+                full,
+                "部分新闻批次 LLM 评分未成功，请稍后重试或检查环境诊断。",
+            )
         return full
+
+    def score_news_with_llm(
+        self,
+        news: pd.DataFrame,
+        symbol: str,
+        query_name: str,
+        start_date: Optional[str],
+        end_date: Optional[str]
+    ) -> Optional[pd.DataFrame]:
+        if not self.news_llm_api_available() or news is None or news.empty:
+            return None
+
+        return self._score_all_news_with_llm(
+            news, symbol, query_name, start_date, end_date, prefer_hf=False
+        )
+
+    def score_news_with_hf_router(
+        self,
+        news: pd.DataFrame,
+        symbol: str,
+        query_name: str,
+        start_date: Optional[str],
+        end_date: Optional[str],
+    ) -> Optional[pd.DataFrame]:
+        if not hf_free_chat_enabled() or news is None or news.empty:
+            return None
+
+        return self._score_all_news_with_llm(
+            news, symbol, query_name, start_date, end_date, prefer_hf=True
+        )
 
     def news_pending_llm_placeholder(self, news: pd.DataFrame) -> pd.DataFrame:
         out = news.copy()
@@ -4396,7 +4525,7 @@ with gr.Blocks(title="A股/ETF 智能持仓助手") as demo:
 
             新闻模块不会直接决定买卖。  
             新闻来源为**东方财富 + 新浪财经**，时间范围为**近两周**（默认 14 天）。  
-            新闻情绪**仅由 LLM 批量打分**（可用 OpenAI 兼容 API 或 Space 的 HF_TOKEN），不使用关键词规则。  
+            新闻情绪**由 LLM 对抓取到的每条新闻逐批完整打分**（可用 OpenAI 兼容 API 或 Space 的 HF_TOKEN），不使用关键词规则。  
             新闻标题可直接点击跳转原文。  
             它只对技术评分做有限调整（约 ±10 分）。  
             新闻调整范围约为 -10 到 +10 分，避免单条新闻标题造成过度决策。
