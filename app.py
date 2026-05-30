@@ -165,14 +165,12 @@ def get_hf_llm_last_error() -> str:
     return _HF_LLM_LAST_ERROR
 
 
-def hf_model_route_variants(model_name: str) -> List[str]:
-    base = model_name.strip()
-    if not base:
-        return []
-    variants = [base]
-    if ":" not in base:
-        variants.extend([f"{base}:fastest", f"{base}:cheapest"])
-    return list(dict.fromkeys(variants))
+def normalize_hf_chat_model(model_name: str) -> str:
+    """Router 只接受标准 repo id；`:cheapest` 等后缀会触发 HTTP 400。"""
+    base = str(model_name or "").strip()
+    if ":" in base:
+        base = base.split(":", 1)[0].strip()
+    return base
 
 
 def _format_hf_call_error(exc: Exception) -> str:
@@ -265,84 +263,84 @@ def call_hf_router_messages(
 
     timeout_seconds = timeout_seconds or max(NEWS_LLM_TIMEOUT_SECONDS, HF_CHAT_TIMEOUT_SECONDS)
     explicit_token = get_hf_token()
+    routed_model = normalize_hf_chat_model(model_name)
+    if not routed_model:
+        set_hf_llm_last_error("模型名为空")
+        return None
+
     errors: List[str] = []
+    payload = {
+        "model": routed_model,
+        "messages": messages,
+        "max_tokens": max_tokens,
+        "temperature": 0,
+    }
 
-    for routed_model in hf_model_route_variants(model_name):
-        client_configs: List[Dict[str, object]] = []
-        if explicit_token:
-            client_configs.append({"api_key": explicit_token})
-            client_configs.append({
-                "api_key": explicit_token,
-                "base_url": "https://router.huggingface.co/v1",
-            })
-        if is_hf_space_runtime():
-            client_configs.append({})
+    client_attempts: List[Dict[str, object]] = []
+    if explicit_token:
+        client_attempts.append({"api_key": explicit_token})
+        client_attempts.append({
+            "api_key": explicit_token,
+            "base_url": "https://router.huggingface.co/v1",
+        })
+    if is_hf_space_runtime():
+        client_attempts.append({})
 
-        for client_kwargs in client_configs:
-            try:
-                from huggingface_hub import InferenceClient
+    for client_kwargs in client_attempts:
+        try:
+            from huggingface_hub import InferenceClient
 
-                client = InferenceClient(
-                    timeout=timeout_seconds,
-                    **{k: v for k, v in client_kwargs.items() if v is not None},
+            client = InferenceClient(
+                timeout=timeout_seconds,
+                **client_kwargs,
+            )
+            completion = client.chat.completions.create(**payload)
+            choices = getattr(completion, "choices", None) or []
+            if choices:
+                message = getattr(choices[0], "message", None)
+                content = getattr(message, "content", None) if message is not None else None
+                if content:
+                    set_hf_llm_last_error("")
+                    return str(content).strip()
+        except Exception as exc:
+            label = "router-client" if client_kwargs.get("base_url") else "inference-client"
+            errors.append(f"{routed_model} {label}: {_format_hf_call_error(exc)}")
+
+    if explicit_token:
+        try:
+            response = requests.post(
+                HF_ROUTER_CHAT_URL,
+                headers={
+                    "Authorization": f"Bearer {explicit_token}",
+                    "Content-Type": "application/json",
+                },
+                json=payload,
+                timeout=timeout_seconds,
+            )
+            if response.status_code >= 400:
+                errors.append(
+                    f"{routed_model} router HTTP {response.status_code}: {response.text[:160]}"
                 )
-                completion = client.chat.completions.create(
-                    model=routed_model,
-                    messages=messages,
-                    max_tokens=max_tokens,
-                    temperature=0,
-                )
-                choices = getattr(completion, "choices", None) or []
-                if choices:
-                    message = getattr(choices[0], "message", None)
-                    content = getattr(message, "content", None) if message is not None else None
-                    if content:
-                        set_hf_llm_last_error("")
-                        return str(content).strip()
-            except Exception as exc:
-                errors.append(f"{routed_model} client: {_format_hf_call_error(exc)}")
+            else:
+                content = extract_chat_completion_text(response.json())
+                if content:
+                    set_hf_llm_last_error("")
+                    return content
+        except Exception as exc:
+            errors.append(f"{routed_model} router: {_format_hf_call_error(exc)}")
 
-        if explicit_token:
-            try:
-                response = requests.post(
-                    HF_ROUTER_CHAT_URL,
-                    headers={
-                        "Authorization": f"Bearer {explicit_token}",
-                        "Content-Type": "application/json",
-                    },
-                    json={
-                        "model": routed_model,
-                        "messages": messages,
-                        "max_tokens": max_tokens,
-                        "temperature": 0,
-                    },
-                    timeout=timeout_seconds,
-                )
-                if response.status_code in {503, 429, 402}:
-                    errors.append(
-                        f"{routed_model} router HTTP {response.status_code}: {response.text[:100]}"
-                    )
-                else:
-                    response.raise_for_status()
-                    content = extract_chat_completion_text(response.json())
-                    if content:
-                        set_hf_llm_last_error("")
-                        return content
-            except Exception as exc:
-                errors.append(f"{routed_model} router: {_format_hf_call_error(exc)}")
-
-        legacy_content = call_hf_legacy_messages(
-            messages=messages,
-            model_name=model_name.split(":")[0],
-            max_tokens=max_tokens,
-            timeout_seconds=timeout_seconds,
-        )
-        if legacy_content:
-            set_hf_llm_last_error("")
-            return legacy_content
+    legacy_content = call_hf_legacy_messages(
+        messages=messages,
+        model_name=routed_model,
+        max_tokens=max_tokens,
+        timeout_seconds=timeout_seconds,
+    )
+    if legacy_content:
+        set_hf_llm_last_error("")
+        return legacy_content
 
     if errors:
-        set_hf_llm_last_error(errors[-1])
+        set_hf_llm_last_error("；".join(errors[:3]))
     return None
 
 
@@ -350,18 +348,34 @@ def probe_hf_llm_chat() -> Dict[str, object]:
     if not get_hf_token() and not is_hf_space_runtime():
         return {"ok": False, "error": "未检测到 HF_TOKEN"}
 
-    test_model = NEWS_HF_MODEL_FALLBACKS[0] if NEWS_HF_MODEL_FALLBACKS else "meta-llama/Llama-3.2-3B-Instruct"
-    content = call_hf_router_messages(
-        messages=[{"role": "user", "content": "只回复一个词：OK"}],
-        model_name=test_model,
-        max_tokens=32,
-        timeout_seconds=25.0,
-    )
+    models_tried = []
+    errors = []
+    for test_model in NEWS_AGENT.news_hf_models()[:4]:
+        models_tried.append(test_model)
+        content = call_hf_router_messages(
+            messages=[{"role": "user", "content": "只回复一个词：OK"}],
+            model_name=test_model,
+            max_tokens=32,
+            timeout_seconds=25.0,
+        )
+        if content:
+            return {
+                "ok": True,
+                "model_tried": test_model,
+                "models_tried": models_tried,
+                "preview": content[:120],
+                "last_error": "",
+            }
+        err = get_hf_llm_last_error()
+        if err:
+            errors.append(f"{test_model}: {err}")
+
     return {
-        "ok": bool(content),
-        "model_tried": test_model,
-        "preview": (content or "")[:120],
-        "last_error": get_hf_llm_last_error(),
+        "ok": False,
+        "model_tried": models_tried[-1] if models_tried else "",
+        "models_tried": models_tried,
+        "preview": "",
+        "last_error": " | ".join(errors[:3]) or get_hf_llm_last_error(),
     }
 
 REPO_ROOT = Path(__file__).resolve().parent
