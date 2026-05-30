@@ -470,7 +470,7 @@ def news_analysis_date_range(end_date: Optional[str] = None) -> Tuple[str, str]:
 # 1. Python 3.13 兼容；
 # 2. 保持 AKShare 数据源；
 # 3. 支持 A 股和 ETF；
-# 4. 左侧 1/4 为候选推荐，右侧 3/4 为主分析区；
+# 4. 左栏为候选推荐，右栏为主分析区；
 # 5. 新闻只作为辅助调整，不直接替代技术面和风险判断；
 # 6. 所有输出均为辅助决策，不构成投资建议。
 
@@ -1410,9 +1410,71 @@ class SymbolProfileAgent:
         "300274": "阳光电源",
     }
 
+    SECTOR_FALLBACK = {
+        "600519": "白酒",
+        "300750": "电池",
+        "000001": "银行",
+        "600036": "银行",
+        "601318": "保险",
+        "000333": "家电行业",
+        "002415": "计算机设备",
+        "002594": "汽车整车",
+        "600276": "化学制药",
+        "688981": "半导体",
+        "000651": "家电行业",
+        "300760": "医疗器械",
+        "300274": "光伏设备",
+    }
+
+    _EM_STOCK_INFO_FIELDS = (
+        "f120,f121,f122,f174,f175,f59,f163,f43,f57,f58,f169,f170,f46,f44,f51,f168,f47,"
+        "f164,f116,f60,f45,f52,f50,f48,f167,f117,f71,f161,f49,f530,f135,f136,f137,f138,"
+        "f139,f141,f142,f144,f145,f147,f148,f140,f143,f146,f149,f55,f62,f162,f92,f173,f104,"
+        "f105,f84,f85,f183,f184,f185,f186,f187,f188,f189,f190,f191,f192,f107,f111,f86,f177,f78,"
+        "f110,f262,f263,f264,f267,f268,f255,f256,f257,f258,f127,f199,f128,f198,f259,f260,f261,"
+        "f171,f277,f278,f279,f288,f152,f250,f251,f252,f253,f254,f269,f270,f271,f272,f273,f274,"
+        "f275,f276,f265,f266,f289,f290,f286,f285,f292,f293,f294,f295,f43"
+    )
+
     def __init__(self):
         self._code_name_map: Optional[Dict[str, str]] = None
         self._sector_cache: Dict[str, str] = {}
+
+    @staticmethod
+    def _eastmoney_market_code(symbol: str) -> int:
+        return 1 if symbol.startswith("6") else 0
+
+    @staticmethod
+    def _clean_profile_text(value: object) -> str:
+        text = str(value or "").strip()
+        if not text or text in {"--", "-", "nan", "None"}:
+            return ""
+        return text
+
+    def _profile_from_em_direct(self, symbol: str) -> Dict[str, str]:
+        """直接解析东财 push2 接口，避免 akshare 偶发列数不匹配。"""
+        try:
+            import requests
+
+            market_code = self._eastmoney_market_code(symbol)
+            response = requests.get(
+                "https://push2.eastmoney.com/api/qt/stock/get",
+                params={
+                    "fltt": "2",
+                    "invt": "2",
+                    "fields": self._EM_STOCK_INFO_FIELDS,
+                    "secid": f"{market_code}.{symbol}",
+                },
+                timeout=12,
+            )
+            response.raise_for_status()
+            data = (response.json() or {}).get("data") or {}
+            return {
+                "name": self._clean_profile_text(data.get("f58")),
+                "sector": self._clean_profile_text(data.get("f127")),
+            }
+        except Exception:
+            return {}
 
     def _ensure_code_name_map(self) -> Dict[str, str]:
         if self._code_name_map is not None:
@@ -1451,7 +1513,7 @@ class SymbolProfileAgent:
         self._code_name_map = mapping
         return mapping
 
-    def _profile_from_em(self, symbol: str) -> Dict[str, str]:
+    def _profile_from_em_akshare(self, symbol: str) -> Dict[str, str]:
         try:
             import akshare as ak
 
@@ -1459,27 +1521,35 @@ class SymbolProfileAgent:
             if info is None or info.empty:
                 return {}
 
-            item_col = "item" if "item" in info.columns else info.columns[0]
-            value_col = "value" if "value" in info.columns else info.columns[1]
-            mapping = dict(zip(info[item_col].astype(str), info[value_col].astype(str)))
+            frame = info.copy()
+            if frame.shape[1] >= 2:
+                frame = frame.iloc[:, :2]
+            frame.columns = ["item", "value"]
+            mapping = dict(zip(frame["item"].astype(str), frame["value"].astype(str)))
 
             name = ""
             for key in ("股票简称", "证券简称", "简称", "股票名称"):
-                value = str(mapping.get(key, "")).strip()
-                if value and value != "--":
+                value = self._clean_profile_text(mapping.get(key, ""))
+                if value:
                     name = value
                     break
 
             sector = ""
             for key in ("行业", "所属行业", "板块", "概念板块"):
-                value = str(mapping.get(key, "")).strip()
-                if value and value != "--":
+                value = self._clean_profile_text(mapping.get(key, ""))
+                if value:
                     sector = value
                     break
 
             return {"name": name, "sector": sector}
         except Exception:
             return {}
+
+    def _profile_from_em(self, symbol: str) -> Dict[str, str]:
+        profile = self._profile_from_em_direct(symbol)
+        if profile.get("name") or profile.get("sector"):
+            return profile
+        return self._profile_from_em_akshare(symbol)
 
     def get_name(self, symbol: str) -> str:
         symbol = normalize_symbol(symbol)
@@ -1513,10 +1583,28 @@ class SymbolProfileAgent:
             self._sector_cache[symbol] = sector
             return sector
 
+        if symbol in self.SECTOR_FALLBACK:
+            sector = self.SECTOR_FALLBACK[symbol]
+            self._sector_cache[symbol] = sector
+            return sector
+
         em_profile = self._profile_from_em(symbol)
-        sector = em_profile.get("sector", "")
+        sector = em_profile.get("sector", "") or self.SECTOR_FALLBACK.get(symbol, "")
         self._sector_cache[symbol] = sector
         return sector
+
+    def fill_sector_column(self, df: pd.DataFrame) -> pd.DataFrame:
+        if df is None or df.empty or "所属板块" not in df.columns or "代码" not in df.columns:
+            return df
+
+        for idx, row in df.iterrows():
+            if str(row.get("所属板块", "")).strip():
+                continue
+            symbol = normalize_symbol(str(row.get("代码", "")))
+            if not symbol:
+                continue
+            df.at[idx, "所属板块"] = self.get_sector(symbol)
+        return df
 
     def get_profile(self, symbol: str) -> Dict[str, str]:
         symbol = normalize_symbol(symbol)
@@ -3438,6 +3526,8 @@ def run_recommendation_pool(
         if not str(df.at[idx, "所属板块"]).strip():
             df.at[idx, "所属板块"] = profile["所属板块"] or meta.get("所属板块", "")
 
+    df = SYMBOL_PROFILE.fill_sector_column(df)
+
     df["综合评分"] = pd.to_numeric(df["综合评分"], errors="coerce")
     sort_col = "排序分" if use_mom_strategy and "排序分" in df.columns else "综合评分"
     df = df.sort_values(sort_col, ascending=False).head(int(top_n))
@@ -3450,7 +3540,7 @@ def run_recommendation_pool(
         "数据日期",
         "当前价格",
         "综合评分",
-        "妈妈策略分",
+        "个人策略分",
         "信号层级",
         "排序分",
         "建议动作",
@@ -3472,7 +3562,7 @@ def run_recommendation_pool(
         f"行情会自动采用所选结束日前可获取的最近交易日。"
     )
     if use_mom_strategy:
-        summary += " **已启用妈妈选股经验（低迷横盘→放量唤醒）优先排序。**"
+        summary += " **已启用个人选股经验（低迷横盘→放量唤醒）优先排序。**"
 
     if source_note:
         summary += f" {source_note}。"
@@ -3553,7 +3643,7 @@ def _summarize_recommendation_row(row: pd.Series, rank: int) -> str:
 
 def recommendation_chat_system_prompt() -> str:
     return (
-        "你是「推荐解读助手」，帮助中老年股民理解左侧候选推荐表。\n"
+        "你是「推荐解读助手」，帮助用户理解当前候选推荐表。\n"
         "硬性规则：\n"
         "1. 只能使用用户提供的推荐表字段，禁止编造价格、新闻、资金数据。\n"
         "2. 直接回答问题，禁止重复「我可以帮你」「请刷新推荐」等套话。\n"
@@ -3689,7 +3779,7 @@ def rule_based_recommendation_chat(message: str, recommend_df) -> str:
     context = recommendation_context_text(recommend_df)
 
     if context.startswith("当前还没有"):
-        return "请先点击左侧「刷新推荐」。刷新后我可以根据表里的名称、评分和操作建议，帮你解释为什么排在前面、哪些需要谨慎。"
+        return "请先点击「刷新推荐」。刷新后我可以根据表里的名称、评分和操作建议，帮你解释为什么排在前面、哪些需要谨慎。"
 
     df = _recommendation_df(recommend_df)
     if df.empty:
@@ -3815,7 +3905,7 @@ def _apply_mom_strategy_if_enabled(
 
         return apply_mom_strategy_to_rows(rows, detail_data, True)
     except Exception as exc:
-        print(f"妈妈策略应用失败: {exc}")
+        print(f"个人选股策略应用失败: {exc}")
         return rows
 
 
@@ -3860,6 +3950,7 @@ def run_portfolio_assistant(
         decision_df["综合评分"] = pd.to_numeric(decision_df["综合评分"], errors="coerce")
         sort_col = "排序分" if use_mom_strategy and "排序分" in decision_df.columns else "综合评分"
         decision_df = decision_df.sort_values(sort_col, ascending=False)
+        decision_df = SYMBOL_PROFILE.fill_sector_column(decision_df)
 
         total_current_weight = sum(holdings.values())
 
@@ -3880,8 +3971,8 @@ def run_portfolio_assistant(
         overall_lines.append("## 总体结论")
         if use_mom_strategy:
             overall_lines.append(
-                "本次已启用**妈妈选股经验**：优先筛选「长期低换手横盘沉睡 → 近期放量换手放大」的标的；"
-                "排序分 = 60% 妈妈策略分 + 40% 默认综合评分。"
+                "本次已启用**个人选股经验**：优先筛选「长期低换手横盘沉睡 → 近期放量换手放大」的标的；"
+                "排序分 = 60% 个人策略分 + 40% 默认综合评分。"
             )
 
         asof_pairs = []
@@ -3940,7 +4031,7 @@ def run_portfolio_assistant(
             "技术评分",
             "新闻调整",
             "综合评分",
-            "妈妈策略分",
+            "个人策略分",
             "信号层级",
             "排序分",
             "策略理由",
@@ -4009,22 +4100,22 @@ with gr.Blocks(title="A股/ETF 智能持仓助手") as demo:
     gr.Markdown("# A股 / ETF 智能持仓助手")
     gr.Markdown(
         """
-        给非技术用户使用的股票和 ETF 辅助决策工具。  
-        输入关注代码和当前持仓，系统结合历史走势、技术信号、仓位风险和相关新闻要点，输出：买入、持有、观察、减仓、卖出，以及仓位调整建议。  
-        输出仅用于辅助研究，不构成投资建议。
+        面向个人投资者的 A 股与 ETF 辅助决策工具。  
+        在关注列表与持仓基础上，结合历史走势、技术信号、仓位风险与新闻要点，输出操作建议与仓位参考。  
+        结论仅供研究参考，不构成投资建议。
         """
     )
 
     with gr.Tab("智能选股与持仓助手"):
         use_mom_strategy = gr.Checkbox(
-            label="启用妈妈选股经验（低迷横盘→低换手沉睡→突然放量唤醒，勾选后优先排序）",
+            label="启用个人选股经验（低迷横盘 → 低换手沉睡 → 放量唤醒，勾选后优先排序）",
             value=False,
-            info="不勾选时使用默认规则（技术+新闻+模型分）；勾选后按妈妈经验加权排序（60% 策略分 + 40% 综合评分）。",
+            info="默认：技术 + 新闻 + 模型综合评分；勾选后按个人经验加权（60% 个人策略分 + 40% 综合评分）。",
         )
 
         with gr.Row():
             with gr.Column(scale=1):
-                gr.Markdown("## 左侧：实时候选推荐")
+                gr.Markdown("## 候选推荐")
 
                 pool_name = gr.Dropdown(
                     label="推荐池",
@@ -4062,7 +4153,7 @@ with gr.Blocks(title="A股/ETF 智能持仓助手") as demo:
                     value=5
                 )
 
-                refresh_button = gr.Button("刷新推荐")
+                refresh_button = gr.Button("刷新推荐", variant="secondary")
 
                 recommend_summary = gr.Markdown(label="推荐说明")
                 recommend_table = gr.Dataframe(label="候选推荐")
@@ -4089,7 +4180,7 @@ with gr.Blocks(title="A股/ETF 智能持仓助手") as demo:
                 )
 
             with gr.Column(scale=3):
-                gr.Markdown("## 右侧：自选股票/ETF、持仓与新闻分析")
+                gr.Markdown("## 自选标的与持仓分析")
 
                 symbols_text = gr.Textbox(
                     label="输入你关注的股票/ETF代码",
@@ -4139,7 +4230,7 @@ with gr.Blocks(title="A股/ETF 智能持仓助手") as demo:
                     value=True
                 )
 
-                analyze_button = gr.Button("一键分析")
+                analyze_button = gr.Button("一键分析", variant="primary")
 
                 overall_summary = gr.Markdown(label="总体结论")
                 decision_table = gr.Dataframe(label="每只股票/ETF决策表")
@@ -4179,7 +4270,7 @@ with gr.Blocks(title="A股/ETF 智能持仓助手") as demo:
         gr.Markdown("## 推荐解读")
         gr.Markdown(
             f"""
-            结合左侧候选推荐结果提问，支持**多轮对话**（会记住上文）。  
+            可结合上方候选推荐结果提问，支持**多轮对话**（会记住上文）。  
             - **AI 模式**：Space 上检测到 Hugging Face Token 时自动启用，默认模型 `{FREE_CHAT_MODEL}`（免费推理）。  
             - **规则模式**：AI 繁忙或未配置 Token 时回退，回答会带「【规则解读】」前缀。  
             对话框可拖拽右下角调整高度。
@@ -4285,12 +4376,12 @@ with gr.Blocks(title="A股/ETF 智能持仓助手") as demo:
             """
             ## 如何使用
 
-            1. 左侧可以刷新推荐池，查看系统当前认为值得关注的候选股票或 ETF。
+            1. 在「候选推荐」区选择推荐池与风险偏好，点击「刷新推荐」查看当前候选标的。
             2. 页面下方「推荐解读」可结合候选结果提问，对话框支持拖拽调整高度。
-            3. 右侧输入你已经关注的股票/ETF代码。
-            4. 当前持仓不是必须填，但填了以后系统可以给出仓位调整建议。
-            5. 勾选“结合相关新闻要点”后，系统会尝试抓取相关新闻标题，并将新闻面作为辅助调整。
-            6. 点击“一键分析”后，查看总体结论、每个标的的操作建议和相关新闻要点。
+            3. 在「自选标的与持仓分析」区输入关注的股票/ETF 代码；持仓为选填，填写后可获得仓位调整建议。
+            4. 可选勾选「启用个人选股经验」，按横盘沉睡→放量唤醒规则优先排序。
+            5. 勾选「结合相关新闻要点」后，系统抓取近期新闻标题，新闻面仅作辅助调整。
+            6. 点击「一键分析」，查看总体结论、逐标的操作建议与相关新闻要点。
 
             ## 建议动作含义
 

@@ -1,4 +1,4 @@
-"""妈妈选股经验：低迷横盘后放量唤醒（v0.1）。"""
+"""个人选股经验：低迷横盘后放量唤醒（v0.1）。"""
 
 from __future__ import annotations
 
@@ -274,7 +274,7 @@ def apply_mom_strategy_to_rows(
         mom_score = float(mom.get("mom_score", 0))
         rank_score = mom_w * mom_score + default_w * default_score
 
-        row["妈妈策略分"] = mom_score
+        row["个人策略分"] = mom_score
         row["信号层级"] = mom.get("signal_level", "")
         row["策略理由"] = mom.get("mom_reason", "")
         row["策略风险"] = mom.get("risk_flags", "")
