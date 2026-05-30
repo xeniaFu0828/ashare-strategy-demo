@@ -60,16 +60,19 @@ TOP_STOCKS_API_URL = os.getenv(
     "https://hujka-a-share-top-stocks-api.hf.space/api/top_stocks",
 )
 TOP_STOCKS_API_TIMEOUT_SECONDS = max(3.0, env_float("ASHARE_TOP_STOCKS_API_TIMEOUT_SECONDS", 10.0))
-FREE_CHAT_MODEL = os.getenv("ASHARE_FREE_CHAT_MODEL", "Qwen/Qwen2.5-3B-Instruct")
+FREE_CHAT_MODEL = os.getenv(
+    "ASHARE_FREE_CHAT_MODEL",
+    "meta-llama/Llama-3.1-8B-Instruct:groq",
+)
 NEWS_HF_MODEL = os.getenv(
     "ASHARE_NEWS_HF_MODEL",
-    "meta-llama/Llama-3.2-3B-Instruct",
+    "meta-llama/Llama-3.1-8B-Instruct:groq",
 )
 FREE_CHAT_MODEL_FALLBACKS = [
     m.strip()
     for m in os.getenv(
         "ASHARE_FREE_CHAT_MODEL_FALLBACKS",
-        "HuggingFaceH4/zephyr-7b-beta,meta-llama/Llama-3.2-3B-Instruct,Qwen/Qwen2.5-1.5B-Instruct",
+        "meta-llama/Llama-3.1-8B-Instruct:groq,Qwen/Qwen2.5-7B-Instruct:together,microsoft/Phi-3-mini-4k-instruct:featherless-ai,openai/gpt-oss-20b:fastest",
     ).split(",")
     if m.strip()
 ]
@@ -77,7 +80,7 @@ NEWS_HF_MODEL_FALLBACKS = [
     m.strip()
     for m in os.getenv(
         "ASHARE_NEWS_HF_MODEL_FALLBACKS",
-        "meta-llama/Llama-3.2-3B-Instruct,Qwen/Qwen2.5-1.5B-Instruct,Qwen/Qwen2.5-3B-Instruct,HuggingFaceH4/zephyr-7b-beta",
+        "meta-llama/Llama-3.1-8B-Instruct:groq,Qwen/Qwen2.5-7B-Instruct:together,Qwen/Qwen2.5-1.5B-Instruct:together,microsoft/Phi-3-mini-4k-instruct:featherless-ai",
     ).split(",")
     if m.strip()
 ]
@@ -166,11 +169,52 @@ def get_hf_llm_last_error() -> str:
 
 
 def normalize_hf_chat_model(model_name: str) -> str:
-    """Router 只接受标准 repo id；`:cheapest` 等后缀会触发 HTTP 400。"""
-    base = str(model_name or "").strip()
+    """保留 Router 的 provider 后缀（如 :groq）；仅用于去空白。"""
+    return str(model_name or "").strip()
+
+
+def legacy_hf_model_id(model_name: str) -> str:
+    """旧版 api-inference 仅接受 repo id，不含 :provider。"""
+    base = normalize_hf_chat_model(model_name)
     if ":" in base:
-        base = base.split(":", 1)[0].strip()
+        return base.split(":", 1)[0].strip()
     return base
+
+
+def fetch_hf_router_model_ids(token: str, limit: int = 20) -> List[str]:
+    if not token:
+        return []
+    import requests
+
+    try:
+        response = requests.get(
+            "https://router.huggingface.co/v1/models",
+            headers={"Authorization": f"Bearer {token}"},
+            timeout=15,
+        )
+        if response.status_code >= 400:
+            return []
+        payload = response.json()
+        models = []
+        for item in payload.get("data", []):
+            model_id = str(item.get("id", "")).strip()
+            if model_id:
+                models.append(model_id)
+        return models[:limit]
+    except Exception:
+        return []
+
+
+def hf_chat_model_candidates(news: bool = False) -> List[str]:
+    base = (
+        [NEWS_HF_MODEL] + NEWS_HF_MODEL_FALLBACKS
+        if news
+        else [FREE_CHAT_MODEL] + FREE_CHAT_MODEL_FALLBACKS
+    )
+    token = get_hf_token()
+    discovered = fetch_hf_router_model_ids(token, limit=12) if token else []
+    merged = list(dict.fromkeys(discovered + base))
+    return [m for m in merged if m]
 
 
 def _format_hf_call_error(exc: Exception) -> str:
@@ -223,7 +267,7 @@ def call_hf_legacy_messages(
         if content:
             prompt_parts.append(f"[{role}]\n{content}")
     prompt = "\n\n".join(prompt_parts)
-    url = HF_LEGACY_INFERENCE_URL.format(model=urllib.parse.quote(model_name, safe=""))
+    url = HF_LEGACY_INFERENCE_URL.format(model=urllib.parse.quote(legacy_hf_model_id(model_name), safe=""))
 
     try:
         response = requests.post(
@@ -331,7 +375,7 @@ def call_hf_router_messages(
 
     legacy_content = call_hf_legacy_messages(
         messages=messages,
-        model_name=routed_model,
+        model_name=legacy_hf_model_id(routed_model),
         max_tokens=max_tokens,
         timeout_seconds=timeout_seconds,
     )
@@ -350,7 +394,7 @@ def probe_hf_llm_chat() -> Dict[str, object]:
 
     models_tried = []
     errors = []
-    for test_model in NEWS_AGENT.news_hf_models()[:4]:
+    for test_model in hf_chat_model_candidates(news=True)[:6]:
         models_tried.append(test_model)
         content = call_hf_router_messages(
             messages=[{"role": "user", "content": "只回复一个词：OK"}],
@@ -832,7 +876,7 @@ def environment_diagnosis():
         "has_hf_token": bool(get_hf_token()),
         "is_hf_space": is_hf_space_runtime(),
         "has_external_api_key": NEWS_AGENT.news_llm_api_available(),
-        "hf_models": NEWS_AGENT.news_hf_models(),
+        "hf_models": hf_chat_model_candidates(news=True)[:8],
         "max_items_per_call": NEWS_LLM_MAX_ITEMS,
         "last_error": get_hf_llm_last_error(),
         "setup_hint": (
@@ -1958,10 +2002,7 @@ class NewsAgent:
         return self.news_llm_api_available() or hf_free_chat_enabled()
 
     def news_hf_models(self) -> List[str]:
-        models = [NEWS_HF_MODEL] + [
-            m for m in NEWS_HF_MODEL_FALLBACKS if m != NEWS_HF_MODEL
-        ]
-        return list(dict.fromkeys(models))
+        return hf_chat_model_candidates(news=True)
 
     def _build_news_llm_prompt(
         self,
@@ -3345,17 +3386,18 @@ def run_recommendation_pool(
     start_date: str,
     end_date: str,
     adjust_label: str,
-    top_n: int
+    top_n: int,
+    use_mom_strategy: bool = False,
 ):
     symbols, recommend_metadata, source_note = resolve_recommendation_symbols(pool_name, int(top_n))
-    rows, _, _, errors = analyze_assets_concurrently(
+    rows, detail_data, _, errors = analyze_assets_concurrently(
         symbols=symbols,
         start_date=start_date,
         end_date=end_date,
         adjust_label=adjust_label,
         risk_preference=risk_preference,
         holdings={},
-        use_news=False
+        use_news=False,
     )
 
     if not rows:
@@ -3364,8 +3406,10 @@ def run_recommendation_pool(
             error_df,
             "推荐池读取失败。可能是 AKShare 数据源暂时不稳定，或候选池中部分代码接口不可用。",
             None,
-            error_df
+            error_df,
         )
+
+    rows = _apply_mom_strategy_if_enabled(rows, detail_data, use_mom_strategy)
 
     df = pd.DataFrame(rows)
 
@@ -3395,8 +3439,8 @@ def run_recommendation_pool(
             df.at[idx, "所属板块"] = profile["所属板块"] or meta.get("所属板块", "")
 
     df["综合评分"] = pd.to_numeric(df["综合评分"], errors="coerce")
-
-    df = df.sort_values("综合评分", ascending=False).head(int(top_n))
+    sort_col = "排序分" if use_mom_strategy and "排序分" in df.columns else "综合评分"
+    df = df.sort_values(sort_col, ascending=False).head(int(top_n))
 
     left_cols = [
         "代码",
@@ -3406,24 +3450,29 @@ def run_recommendation_pool(
         "数据日期",
         "当前价格",
         "综合评分",
+        "妈妈策略分",
+        "信号层级",
+        "排序分",
         "建议动作",
         "建议仓位",
         "推荐来源",
-        "所属板块",
         "接口20日涨幅",
         "近20日涨跌",
         "RSI",
+        "策略理由",
         "技术理由",
-        "技术风险"
+        "技术风险",
     ]
 
-    df_display = df[left_cols].copy()
+    df_display = df[[col for col in left_cols if col in df.columns]].copy()
 
     summary = (
         f"推荐池：{pool_name}。风险偏好：{risk_preference}。"
         f"候选池共 {len(symbols)} 个，本次成功分析 {len(rows)} 个，展示前 {len(df_display)} 个。"
         f"行情会自动采用所选结束日前可获取的最近交易日。"
     )
+    if use_mom_strategy:
+        summary += " **已启用妈妈选股经验（低迷横盘→放量唤醒）优先排序。**"
 
     if source_note:
         summary += f" {source_note}。"
@@ -3581,7 +3630,7 @@ def call_hf_legacy_text_model(
         f"用户问题：{message}\n\n"
         "请用中文直接回答："
     )
-    url = HF_LEGACY_INFERENCE_URL.format(model=urllib.parse.quote(model_name, safe=""))
+    url = HF_LEGACY_INFERENCE_URL.format(model=urllib.parse.quote(legacy_hf_model_id(model_name), safe=""))
 
     try:
         response = requests.post(
@@ -3617,7 +3666,7 @@ def call_free_hf_chat_model(
     if not hf_free_chat_enabled():
         return None
 
-    models = [FREE_CHAT_MODEL] + [m for m in FREE_CHAT_MODEL_FALLBACKS if m != FREE_CHAT_MODEL]
+    models = hf_chat_model_candidates(news=False)
 
     for model_name in models:
         answer = call_hf_router_chat_model(
@@ -3754,6 +3803,22 @@ def recommendation_chat(message: str, history, recommend_df):
 # 10. 主分析区：多股票/ETF + 持仓 + 新闻
 # ============================================================
 
+def _apply_mom_strategy_if_enabled(
+    rows: List[Dict],
+    detail_data: Dict[str, pd.DataFrame],
+    enabled: bool,
+) -> List[Dict]:
+    if not enabled:
+        return rows
+    try:
+        from mom_strategy import apply_mom_strategy_to_rows
+
+        return apply_mom_strategy_to_rows(rows, detail_data, True)
+    except Exception as exc:
+        print(f"妈妈策略应用失败: {exc}")
+        return rows
+
+
 def run_portfolio_assistant(
     symbols_text: str,
     holdings_text: str,
@@ -3762,7 +3827,8 @@ def run_portfolio_assistant(
     start_date: str,
     end_date: str,
     adjust_label: str,
-    use_news: bool
+    use_news: bool,
+    use_mom_strategy: bool = False,
 ):
     try:
         symbols = parse_symbol_text(symbols_text)
@@ -3788,9 +3854,12 @@ def run_portfolio_assistant(
         if not rows:
             raise ValueError(f"所有代码都分析失败：{errors}")
 
+        rows = _apply_mom_strategy_if_enabled(rows, detail_data, use_mom_strategy)
+
         decision_df = pd.DataFrame(rows)
         decision_df["综合评分"] = pd.to_numeric(decision_df["综合评分"], errors="coerce")
-        decision_df = decision_df.sort_values("综合评分", ascending=False)
+        sort_col = "排序分" if use_mom_strategy and "排序分" in decision_df.columns else "综合评分"
+        decision_df = decision_df.sort_values(sort_col, ascending=False)
 
         total_current_weight = sum(holdings.values())
 
@@ -3809,6 +3878,11 @@ def run_portfolio_assistant(
 
         overall_lines = []
         overall_lines.append("## 总体结论")
+        if use_mom_strategy:
+            overall_lines.append(
+                "本次已启用**妈妈选股经验**：优先筛选「长期低换手横盘沉睡 → 近期放量换手放大」的标的；"
+                "排序分 = 60% 妈妈策略分 + 40% 默认综合评分。"
+            )
 
         asof_pairs = []
         if "数据日期" in decision_df.columns:
@@ -3866,6 +3940,13 @@ def run_portfolio_assistant(
             "技术评分",
             "新闻调整",
             "综合评分",
+            "妈妈策略分",
+            "信号层级",
+            "排序分",
+            "策略理由",
+            "策略风险",
+            "当日换手",
+            "20日量比",
             "新闻结论",
             "建议动作",
             "当前仓位",
@@ -3884,7 +3965,9 @@ def run_portfolio_assistant(
             "新闻要点",
         ]
 
-        decision_display = decision_df[portfolio_cols].copy()
+        decision_display = decision_df[
+            [col for col in portfolio_cols if col in decision_df.columns]
+        ].copy()
 
         if focus_symbol is None or str(focus_symbol).strip() == "":
             focus_symbol = decision_df.iloc[0]["代码"]
@@ -3933,6 +4016,12 @@ with gr.Blocks(title="A股/ETF 智能持仓助手") as demo:
     )
 
     with gr.Tab("智能选股与持仓助手"):
+        use_mom_strategy = gr.Checkbox(
+            label="启用妈妈选股经验（低迷横盘→低换手沉睡→突然放量唤醒，勾选后优先排序）",
+            value=False,
+            info="不勾选时使用默认规则（技术+新闻+模型分）；勾选后按妈妈经验加权排序（60% 策略分 + 40% 综合评分）。",
+        )
+
         with gr.Row():
             with gr.Column(scale=1):
                 gr.Markdown("## 左侧：实时候选推荐")
@@ -3988,7 +4077,8 @@ with gr.Blocks(title="A股/ETF 智能持仓助手") as demo:
                         pool_start_date,
                         pool_end_date,
                         pool_adjust,
-                        pool_top_n
+                        pool_top_n,
+                        use_mom_strategy,
                     ],
                     outputs=[
                         recommend_table,
@@ -4073,7 +4163,8 @@ with gr.Blocks(title="A股/ETF 智能持仓助手") as demo:
                         main_start_date,
                         main_end_date,
                         main_adjust,
-                        use_news
+                        use_news,
+                        use_mom_strategy,
                     ],
                     outputs=[
                         overall_summary,

@@ -1,0 +1,54 @@
+# 妈妈选股经验：低迷横盘小盘股 → 低换手沉睡 → 突然放量唤醒
+# 勾选「妈妈选股经验」时优先按本配置打分排序
+
+universe:
+  float_market_cap_min: 2000000000
+  float_market_cap_max: 3000000000
+  total_market_cap_max: 5000000000
+
+dormant:
+  dormant_window_short: 60
+  dormant_window_long: 120
+  avg_turnover_60d_max: 1.0
+  avg_turnover_120d_max: 1.2
+  price_range_60d_max: 0.30
+  price_range_120d_max: 0.45
+  return_60d_max: 0.25
+  volume_contraction_ratio_max: 0.7
+
+trigger:
+  turnover_today_min: 3.0
+  turnover_3d_avg_min: 2.5
+  amount_min: 300000000
+  amount_good: 500000000
+  amount_strong: 1000000000
+  volume_ratio_20d_min: 2.0
+  volume_ratio_60d_min: 2.5
+  turnover_sum_20d_min: 20.0
+  turnover_sum_20d_max: 80.0
+
+technical:
+  require_close_above_ma20: true
+  return_5d_max: 0.25
+  return_20d_max: 0.50
+
+fundamental:
+  pe_preferred_max: 30
+  pe_allowed_max: 40
+  pe_hot_theme_max: 60
+
+score_weights:
+  dormant_structure: 25
+  volume_turnover_trigger: 35
+  liquidity_amount: 15
+  valuation_fundamental: 10
+  theme_sector_strength: 10
+  institution_fund_holding: 5
+
+signal_thresholds:
+  strong_min: 80
+  watch_min: 65
+
+blend_with_default:
+  mom_weight: 0.60
+  default_weight: 0.40
