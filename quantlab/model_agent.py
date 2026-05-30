@@ -23,12 +23,17 @@ class TrainedModel:
 
     def predict(self, x: pd.DataFrame) -> np.ndarray:
         cols = [c for c in self.feature_columns if c in x.columns]
+        x_clean = (
+            x[cols]
+            .replace([np.inf, -np.inf], np.nan)
+            .fillna(0.0)
+        )
         model = self.pipeline.named_steps["model"]
         if hasattr(model, "predict_proba"):
-            proba = self.pipeline.predict_proba(x[cols])
+            proba = self.pipeline.predict_proba(x_clean)
             if proba.ndim == 2 and proba.shape[1] >= 2:
                 return np.asarray(proba[:, 1], dtype=float)
-        return np.asarray(self.pipeline.predict(x[cols]), dtype=float)
+        return np.asarray(self.pipeline.predict(x_clean), dtype=float)
 
     def predict_score(self, x: pd.DataFrame) -> np.ndarray:
         return model_pred_to_score(self.predict(x))
