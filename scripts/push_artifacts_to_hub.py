@@ -14,10 +14,14 @@ if str(ROOT) not in sys.path:
 
 ARTIFACT_PATHS = [
     "artifacts/scores/latest_scores.csv",
+    "artifacts/production_manifest.json",
     "artifacts/reports/latest_model_report.json",
     "artifacts/backtests/walk_forward_result.csv",
+    "artifacts/models/current_model.pkl",
     "artifacts/models/feature_columns.json",
     "artifacts/models/decision_rules.json",
+    "artifacts/models/sector_models_manifest.json",
+    "experiments/my_portfolio.yaml",
 ]
 
 

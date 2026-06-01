@@ -1,0 +1,30 @@
+updated_at: '2026-06-01T15:44:08.980795+00:00'
+source: notebooks/01_quantlab_research_cockpit.ipynb
+pool: 大池
+symbols: ''
+watchlist_file: ''
+max_symbols: 220
+start_date: '20230531'
+end_date: ''
+label: target_rank_10
+models:
+- ridge
+- random_forest
+- hist_gradient_boosting
+use_sector_features: true
+use_dynamics_features: true
+use_dormant_awakening_features: true
+hierarchical_training: true
+run_patchtst: true
+run_foundation_benchmark: false
+run_publish: true
+run_git_push: true
+run_hub_upload: false
+fusion:
+  tabular_weight: 0.55
+  patchtst_weight: 0.35
+  awakening_weight: 0.1
+  use_rank_actions: true
+  strong_top_pct: 0.05
+  hold_top_pct: 0.15
+portfolio: experiments/my_portfolio.yaml

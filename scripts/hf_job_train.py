@@ -44,11 +44,13 @@ from pathlib import Path
 
 ARTIFACT_PATHS = [
     "artifacts/scores/latest_scores.csv",
+    "artifacts/production_manifest.json",
     "artifacts/reports/latest_model_report.json",
     "artifacts/backtests/walk_forward_result.csv",
     "artifacts/models/current_model.pkl",
     "artifacts/models/feature_columns.json",
     "artifacts/models/decision_rules.json",
+    "experiments/notebook_workflow.yaml",
 ]
 
 
@@ -109,27 +111,23 @@ def main() -> None:
         token=token,
     )
 
-    print("=== [2/4] 运行本地工作流（下载 + 训练）===", flush=True)
+    print("=== [2/4] 发布训练（publish_to_space.py）===", flush=True)
     workflow = [
         sys.executable,
-        "scripts/local_workflow.py",
-        "--start",
-        args.start,
-        "--models",
-        args.models,
-        "--label",
-        args.label,
+        "scripts/publish_to_space.py",
+        "--ignore-yaml",
+        "--pool",
+        args.pool or "大池",
         "--max-symbols",
         str(args.max_symbols),
+        "--start",
+        args.start,
+        "--train-patchtst",
     ]
     if args.end:
         workflow.extend(["--end", args.end])
-    if args.pool:
-        workflow.extend(["--pool", args.pool])
     if args.symbols:
         workflow.extend(["--symbols", args.symbols])
-    if args.skip_download:
-        workflow.append("--skip-download")
 
     run_cmd(workflow, work)
 

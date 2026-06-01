@@ -29,6 +29,7 @@ data_cache/**/*.json
 # --- 训练产物（大文件不上传；评分表等由 git 显式跟踪）---
 artifacts/models/*.pkl
 artifacts/models/*.joblib
+artifacts/models/*.pt
 
 # --- 个人自选（每人不同）---
 experiments/my_watchlist.txt

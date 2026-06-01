@@ -1,0 +1,37 @@
+{
+  "generated_at": "2026-06-01T16:05:30.124759+00:00",
+  "space_repo": "xeniafu/ashare-strategy-demo",
+  "export_mode": "notebook_workflow",
+  "score_file": "artifacts/scores/latest_scores.csv",
+  "universe_size": 187,
+  "score_date": "2026-05-29",
+  "model_source": "fusion_tabular_patchtst",
+  "score_method": "fusion_tabular_patchtst_awakening",
+  "patchtst_included": true,
+  "action_distribution": {
+    "减仓观察": 84,
+    "观察": 56,
+    "继续持有": 28,
+    "风险回避": 10,
+    "强势持有": 9
+  },
+  "tabular_model": "ridge",
+  "gate_passed": true,
+  "walk_forward_mean_rank_ic": 0.12005026452857497,
+  "patchtst_valid_rank_ic": 0.04795502011506243,
+  "patchtst_test_rank_ic": 0.0843001099684005,
+  "fusion_weights": {
+    "tabular_weight": 0.55,
+    "patchtst_weight": 0.35,
+    "awakening_weight": 0.1,
+    "use_rank_actions": true,
+    "strong_top_pct": 0.05,
+    "hold_top_pct": 0.15,
+    "trim_bottom_pct": 0.15,
+    "risk_bottom_pct": 0.05,
+    "final_model_weight": 0.4,
+    "final_technical_weight": 0.25,
+    "final_risk_weight": 0.15,
+    "final_neutral_weight": 0.2
+  }
+}

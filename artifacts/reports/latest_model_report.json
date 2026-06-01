@@ -1,16 +1,50 @@
 {
-  "generated_at": "2026-05-30T13:58:14.221609+00:00",
+  "generated_at": "2026-06-01T16:05:30.124499+00:00",
   "label": "target_rank_10",
-  "universe_size": 4,
-  "rows": 8042,
+  "universe_size": 187,
+  "rows": 135246,
   "selected_model": "ridge",
+  "export_mode": "notebook_workflow",
   "walk_forward": {
-    "passed": false,
-    "windows": 0,
-    "positive_windows": 0,
-    "mean_rank_ic": NaN,
-    "mean_daily_net": 0.0026386138911488723,
-    "mean_max_drawdown": -0.05582755927260594
+    "passed": true,
+    "windows": 12,
+    "positive_windows": 10,
+    "mean_rank_ic": 0.12005026452857497,
+    "mean_daily_net": 0.058022173939585024,
+    "mean_max_drawdown": -0.16359070050275018
   },
-  "gate_passed": false
+  "gate_passed": true,
+  "patchtst_metrics": {
+    "valid": {
+      "daily_rank_ic": 0.04795502011506243,
+      "top_bottom_spread": 0.0009186024471442642,
+      "direction_accuracy": 0.5072390027290808
+    },
+    "test": {
+      "daily_rank_ic": 0.0843001099684005,
+      "top_bottom_spread": 0.012258945805756557,
+      "direction_accuracy": 0.5003475601279022
+    }
+  },
+  "fusion_weights": {
+    "tabular_weight": 0.55,
+    "patchtst_weight": 0.35,
+    "awakening_weight": 0.1,
+    "use_rank_actions": true,
+    "strong_top_pct": 0.05,
+    "hold_top_pct": 0.15,
+    "trim_bottom_pct": 0.15,
+    "risk_bottom_pct": 0.05,
+    "final_model_weight": 0.4,
+    "final_technical_weight": 0.25,
+    "final_risk_weight": 0.15,
+    "final_neutral_weight": 0.2
+  },
+  "action_distribution": {
+    "减仓观察": 84,
+    "观察": 56,
+    "继续持有": 28,
+    "风险回避": 10,
+    "强势持有": 9
+  }
 }
