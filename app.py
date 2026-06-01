@@ -425,8 +425,10 @@ def probe_hf_llm_chat() -> Dict[str, object]:
 
 REPO_ROOT = Path(__file__).resolve().parent
 QUANTLAB_SCORES_PATH = REPO_ROOT / "artifacts" / "scores" / "latest_scores.csv"
+QUANTLAB_MANIFEST_PATH = REPO_ROOT / "artifacts" / "production_manifest.json"
 _QUANTLAB_SCORES_CACHE: Dict[str, Dict] = {}
 _QUANTLAB_SCORES_MTIME: float = 0.0
+_QUANTLAB_MANIFEST_CACHE: Dict[str, object] = {}
 
 
 def china_now() -> datetime:
@@ -3179,6 +3181,66 @@ REPORT_AGENT = ReportAgent()
 # 8. 单资产分析：技术面 + 新闻面 + 持仓
 # ============================================================
 
+def load_quantlab_manifest() -> Dict[str, object]:
+    """读取 production_manifest.json（融合版本、训练时间等）。"""
+    global _QUANTLAB_MANIFEST_CACHE
+    if not QUANTLAB_MANIFEST_PATH.exists():
+        try:
+            from quantlab.manifest_utils import bootstrap_manifest_from_artifacts
+
+            bootstrap_manifest_from_artifacts()
+        except Exception:
+            return {}
+    if not QUANTLAB_MANIFEST_PATH.exists():
+        return {}
+    try:
+        payload = json.loads(QUANTLAB_MANIFEST_PATH.read_text(encoding="utf-8"))
+        if isinstance(payload, dict):
+            _QUANTLAB_MANIFEST_CACHE = payload
+            return payload
+    except Exception:
+        pass
+    return {}
+
+
+PORTFOLIO_YAML_PATH = REPO_ROOT / "experiments" / "my_portfolio.yaml"
+
+
+def prefill_inputs_from_portfolio_yaml() -> Tuple[str, str, str]:
+    """从 experiments/my_portfolio.yaml 填入关注代码与持仓框。"""
+    if not PORTFOLIO_YAML_PATH.is_file():
+        return (
+            gr.update(),
+            gr.update(),
+            "未找到 experiments/my_portfolio.yaml",
+        )
+    try:
+        import yaml
+
+        raw = yaml.safe_load(PORTFOLIO_YAML_PATH.read_text(encoding="utf-8")) or {}
+        holdings = [normalize_symbol(s) for s in raw.get("holdings", [])]
+        watchlist = [normalize_symbol(s) for s in raw.get("watchlist", [])]
+        ordered: List[str] = []
+        for sym in watchlist + holdings:
+            if sym not in ordered:
+                ordered.append(sym)
+        symbols_text = ",".join(ordered)
+        holdings_lines = "\n".join(f"{sym},0" for sym in holdings)
+        msg = f"已从 yaml 填入：关注 {len(ordered)} 只，持仓 {len(holdings)} 只（仓位请自行修改百分比）。"
+        return symbols_text, holdings_lines, msg
+    except Exception as exc:
+        return gr.update(), gr.update(), f"读取 yaml 失败：{exc}"
+
+
+def render_quantlab_status_footer() -> str:
+    try:
+        from quantlab.manifest_utils import format_quantlab_status_markdown
+
+        return format_quantlab_status_markdown(load_quantlab_manifest())
+    except Exception as exc:
+        return f"**QuantLab 模型评分版本**：加载失败（{exc}）"
+
+
 def load_quantlab_scores() -> Dict[str, Dict]:
     """读取 Quant Lab 产出的 latest_scores.csv；无文件时返回空 dict。"""
     global _QUANTLAB_SCORES_CACHE, _QUANTLAB_SCORES_MTIME
@@ -3237,6 +3299,10 @@ def blend_decision_score(
         "used_model": False,
         "model_score": np.nan,
         "model_action": "",
+        "model_rank": "",
+        "model_universe_size": "",
+        "model_source": "",
+        "direction_prob": np.nan,
     }
 
     if not model_row:
@@ -3261,6 +3327,25 @@ def blend_decision_score(
     meta["used_model"] = True
     meta["model_score"] = round(model_score, 2)
     meta["model_action"] = str(model_row.get("model_action", ""))
+    rank_value = model_row.get("model_rank", model_row.get("rank", ""))
+    universe_value = model_row.get("universe_size", "")
+    if str(rank_value).strip():
+        try:
+            rank_value = int(float(rank_value))
+        except Exception:
+            pass
+    if str(universe_value).strip():
+        try:
+            universe_value = int(float(universe_value))
+        except Exception:
+            pass
+    meta["model_rank"] = rank_value
+    meta["model_universe_size"] = universe_value
+    meta["model_source"] = str(model_row.get("model_source", model_row.get("score_method", "")))
+    meta["direction_prob"] = safe_float(model_row.get("direction_prob"))
+    meta["tabular_score"] = safe_float(model_row.get("tabular_score"))
+    meta["patchtst_score"] = safe_float(model_row.get("patchtst_score"))
+    meta["portfolio_tag"] = str(model_row.get("portfolio_tag", ""))
 
     return float(np.clip(final_score, 0, 100)), meta
 
@@ -3363,6 +3448,11 @@ def analyze_one_asset(
     observe_price = latest_close * 1.03 if not pd.isna(latest_close) else np.nan
 
     profile = SYMBOL_PROFILE.get_profile(symbol)
+    model_rank = model_meta.get("model_rank", "")
+    model_universe = model_meta.get("model_universe_size", "")
+    model_rank_label = ""
+    if str(model_rank).strip():
+        model_rank_label = f"{model_rank}/{model_universe}" if str(model_universe).strip() else str(model_rank)
 
     row = {
         "代码": symbol,
@@ -3373,7 +3463,13 @@ def analyze_one_asset(
         "当前价格": round(metrics.get("close", np.nan), 3),
         "技术评分": round(technical_score, 2),
         "模型评分": model_meta.get("model_score", np.nan),
+        "模型排名": model_rank_label,
+        "模型方向概率": safe_pct(model_meta.get("direction_prob")),
+        "模型来源": model_meta.get("model_source", ""),
         "模型建议": model_meta.get("model_action", ""),
+        "Tabular分": model_meta.get("tabular_score", np.nan),
+        "PatchTST分": model_meta.get("patchtst_score", np.nan),
+        "组合标签": model_meta.get("portfolio_tag", ""),
         "使用模型分": "是" if model_meta.get("used_model") else "否",
         "新闻调整": round(news_adjust, 2),
         "综合评分": round(final_score, 2),
@@ -3403,6 +3499,19 @@ def analyze_one_asset(
     }
 
     return row, display_df, news_df
+
+
+def model_coverage_summary(df: pd.DataFrame) -> str:
+    if df is None or df.empty or "使用模型分" not in df.columns:
+        return "模型覆盖：0/0。"
+    used = int((df["使用模型分"].astype(str) == "是").sum())
+    total = int(len(df))
+    source_text = ""
+    if "模型来源" in df.columns:
+        sources = sorted({str(v).strip() for v in df["模型来源"].dropna().tolist() if str(v).strip()})
+        if sources:
+            source_text = f" 来源：{', '.join(sources[:3])}。"
+    return f"模型覆盖：{used}/{total} 个标的已纳入模型评分。{source_text}"
 
 
 def analyze_assets_concurrently(
@@ -3669,6 +3778,12 @@ def run_recommendation_pool(
         "数据日期",
         "当前价格",
         "综合评分",
+        "模型评分",
+        "模型排名",
+        "模型方向概率",
+        "模型建议",
+        "模型来源",
+        "使用模型分",
         "个人策略分",
         "信号层级",
         "排序分",
@@ -3689,9 +3804,10 @@ def run_recommendation_pool(
         f"推荐池：{pool_name}。风险偏好：{risk_preference}。"
         f"候选池共 {len(symbols)} 个，本次成功分析 {len(rows)} 个，展示前 {len(df_display)} 个。"
         f"行情会自动采用所选结束日前可获取的最近交易日。"
+        f"{model_coverage_summary(df)}"
     )
     if use_mom_strategy:
-        summary += " **已启用个人选股经验（低迷横盘→放量唤醒）优先排序。**"
+        summary += " **已启用个人选股经验（低迷横盘→放量唤醒）优先排序；排序分 = 60% 个人策略分 + 40% 已融合模型的综合评分。**"
 
     if source_note:
         summary += f" {source_note}。"
@@ -4101,8 +4217,9 @@ def run_portfolio_assistant(
         if use_mom_strategy:
             overall_lines.append(
                 "本次已启用**个人选股经验**：优先筛选「长期低换手横盘沉睡 → 近期放量换手放大」的标的；"
-                "排序分 = 60% 个人策略分 + 40% 默认综合评分。"
+                "排序分 = 60% 个人策略分 + 40% 已融合模型、技术、新闻、风险与仓位的综合评分。"
             )
+        overall_lines.append(model_coverage_summary(decision_df))
 
         asof_pairs = []
         if "数据日期" in decision_df.columns:
@@ -4158,6 +4275,12 @@ def run_portfolio_assistant(
             "类型",
             "数据日期",
             "技术评分",
+            "模型评分",
+            "模型排名",
+            "模型方向概率",
+            "模型建议",
+            "模型来源",
+            "使用模型分",
             "新闻调整",
             "综合评分",
             "个人策略分",
@@ -4239,7 +4362,7 @@ with gr.Blocks(title="A股/ETF 智能持仓助手") as demo:
         use_mom_strategy = gr.Checkbox(
             label="启用个人选股经验（低迷横盘 → 低换手沉睡 → 放量唤醒，勾选后优先排序）",
             value=False,
-            info="默认：技术 + 新闻 + 模型综合评分；勾选后按个人经验加权（60% 个人策略分 + 40% 综合评分）。",
+            info="默认：模型 + 技术 + 新闻 + 风险 + 仓位综合评分；勾选后按个人经验加权（60% 个人策略分 + 40% 已融合模型的综合评分）。",
         )
 
         with gr.Row():
@@ -4316,6 +4439,13 @@ with gr.Blocks(title="A股/ETF 智能持仓助手") as demo:
                     value="600519,300750,510300,159915",
                     lines=3,
                     placeholder="例如：600519,300750,510300,159915"
+                )
+
+                portfolio_prefill_msg = gr.Markdown("")
+                portfolio_prefill_btn = gr.Button(
+                    "从 experiments/my_portfolio.yaml 填入持仓与关注",
+                    variant="secondary",
+                    size="sm",
                 )
 
                 holdings_text = gr.Textbox(
@@ -4537,6 +4667,21 @@ with gr.Blocks(title="A股/ETF 智能持仓助手") as demo:
             任何买卖决策仍需要结合基本面、市场环境、个人风险承受能力和资金安排。
             """
         )
+
+    with gr.Accordion("QuantLab 模型评分版本", open=False):
+        quantlab_status_footer = gr.Markdown(value=render_quantlab_status_footer())
+
+    portfolio_prefill_btn.click(
+        fn=prefill_inputs_from_portfolio_yaml,
+        inputs=[],
+        outputs=[symbols_text, holdings_text, portfolio_prefill_msg],
+    )
+
+    demo.load(
+        fn=render_quantlab_status_footer,
+        inputs=[],
+        outputs=quantlab_status_footer,
+    )
 
 
 if __name__ == "__main__":
