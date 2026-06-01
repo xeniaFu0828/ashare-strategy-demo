@@ -3425,6 +3425,9 @@ def analyze_one_asset(
             end_date=end_date,
         )
     except Exception as exc:
+        import traceback
+
+        traceback.print_exc()
         print(f"[quantlab] 模型分获取失败 {symbol}: {exc}", flush=True)
         quantlab_row = load_quantlab_scores().get(symbol)
     final_score, model_meta = blend_decision_score(

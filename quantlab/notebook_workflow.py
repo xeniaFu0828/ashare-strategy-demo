@@ -134,7 +134,15 @@ def finalize_publish_from_notebook(
     manifest_path = bootstrap_manifest_from_artifacts()
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     manifest["export_mode"] = "notebook_workflow"
-    manifest["fusion_weights"] = asdict(fusion_cfg)
+    from quantlab.space_bundle import enrich_production_manifest
+
+    patch_ok = patch_agent is not None and patch_agent.model is not None
+    manifest = enrich_production_manifest(
+        manifest,
+        fusion_cfg=fusion_cfg,
+        workflow_cfg=load_notebook_config(),
+        patchtst_included=patch_ok,
+    )
     manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
 
     return {
@@ -163,22 +171,27 @@ def _git_addable_paths(paths: List[str]) -> List[str]:
     return addable
 
 
-# Space 只需 CSV + 小体积元数据；大模型文件留在本机 data_cache / artifacts
-GIT_PUSH_PATHS = [
-    "artifacts/scores/latest_scores.csv",
-    "artifacts/production_manifest.json",
-    "artifacts/reports/latest_model_report.json",
-    "artifacts/backtests/walk_forward_result.csv",
-    "artifacts/models/feature_columns.json",
-    "artifacts/models/decision_rules.json",
-    "experiments/notebook_workflow.yaml",
-    "experiments/my_portfolio.yaml",
-]
+from quantlab.space_bundle import GIT_PUSH_PATHS, validate_inference_bundle  # noqa: E402
 
 
 def push_artifacts_to_space(*, git_push: bool = False, hub_upload: bool = False) -> None:
-    """Notebook §8：推送到 Hugging Face Space。"""
+    """
+    Notebook §8：发布推理包到 Hugging Face Space。
+
+    - git_push：代码 + CSV/JSON/YAML 配置（不含 .pkl/.pt）
+    - hub_upload：模型权重 + 与 git 相同的小文件（推荐 §8 两个都 True）
+    """
     import sys
+
+    missing, present = validate_inference_bundle()
+    if missing:
+        raise FileNotFoundError(
+            "推理包不完整，请先完成 notebook §7：\n  "
+            + "\n  ".join(missing)
+        )
+    print("推理包检查通过：", len(present), "个文件就绪")
+    for rel in present:
+        print(f"  ✓ {rel}")
 
     if git_push:
         print("git add …")

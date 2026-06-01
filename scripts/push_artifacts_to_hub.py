@@ -12,23 +12,11 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-# 大文件（.pkl / .pt）须走 Hub API，不能 git push 到 Space
-ARTIFACT_PATHS = [
-    "artifacts/scores/latest_scores.csv",
-    "artifacts/production_manifest.json",
-    "artifacts/reports/latest_model_report.json",
-    "artifacts/backtests/walk_forward_result.csv",
-    "artifacts/models/feature_columns.json",
-    "artifacts/models/decision_rules.json",
-    "artifacts/models/sector_models_manifest.json",
-    "experiments/my_portfolio.yaml",
-    "experiments/notebook_workflow.yaml",
-]
-
-MODEL_PATHS = [
-    "artifacts/models/current_model.pkl",
-    "artifacts/models/patchtst_bundle.pt",
-]
+from quantlab.space_bundle import (  # noqa: E402
+    HUB_METADATA_PATHS,
+    HUB_UPLOAD_PATHS,
+    validate_inference_bundle,
+)
 
 
 def parse_args() -> argparse.Namespace:
@@ -55,10 +43,17 @@ def main() -> None:
 
     from huggingface_hub import HfApi
 
+    missing, _ = validate_inference_bundle()
+    if missing:
+        print("错误：推理包不完整，请先 notebook §7 训练导出：", file=sys.stderr)
+        for rel in missing:
+            print(f"  - {rel}", file=sys.stderr)
+        sys.exit(1)
+
     api = HfApi(token=token)
-    msg = args.commit_message or "CI: update Quant Lab artifacts"
+    msg = args.commit_message or "Publish QuantLab inference bundle (models + config)"
     uploaded = []
-    for rel in ARTIFACT_PATHS + MODEL_PATHS:
+    for rel in HUB_METADATA_PATHS + HUB_UPLOAD_PATHS:
         path = ROOT / rel
         if not path.is_file():
             print(f"跳过（不存在）: {rel}")

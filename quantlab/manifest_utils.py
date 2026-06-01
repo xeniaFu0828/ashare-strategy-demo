@@ -106,6 +106,7 @@ def format_quantlab_status_markdown(manifest: Optional[Dict[str, Any]] = None) -
         f"| 股票池数量 | {_fmt(manifest.get('universe_size'))} |",
         f"| Tabular 模型 | {_fmt(manifest.get('tabular_model'))} |",
         f"| 含 PatchTST | {'是' if manifest.get('patchtst_included') else '否'} |",
+        f"| 在线推理（任意标的） | {'是' if manifest.get('online_scoring_enabled') else '否'} |",
         f"| walk-forward 通过 | {'是' if manifest.get('gate_passed') else '否'} |",
     ]
     if isinstance(fusion, dict) and fusion:

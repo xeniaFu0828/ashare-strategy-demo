@@ -1,108 +1,90 @@
-# 工作流说明（测试前必读）
+# 工作流说明（本地训练 → Space 在线预测）
 
-## 架构一览
+## 你的目标（架构）
 
 ```text
-notebooks/01_quantlab_research_cockpit.ipynb   ← ★ 唯一完整主流程（§1→§8）
-        │
-        ├─ experiments/notebook_workflow.yaml   ← §1 自动保存参数
-        ├─ experiments/my_portfolio.yaml        ← 持仓/关注
-        │
-        ▼
-artifacts/scores/latest_scores.csv              ← Space 读取
-artifacts/production_manifest.json
-artifacts/models/current_model.pkl
-artifacts/models/patchtst_bundle.pt
-
-app.py（Hugging Face Space）                    ← 读 CSV + 在线推理（任意标的）+ LLM 新闻
+本地 notebook §1–§7
+  训练 tabular + PatchTST，调好 fusion / 特征开关
+  写入：模型权重 + notebook_workflow.yaml + manifest
+        ↓
+§8 发布「推理包」到 Hugging Face Space
+  ① git push   → 代码 + 配置 YAML/JSON + 大池 CSV（快查）
+  ② Hub API   → current_model.pkl + patchtst_bundle.pt（不能 git push）
+        ↓
+Space app.py
+  任意输入股票 → online_scoring 拉行情 → 用已上传模型+配置现场打分
+  大池已有行 → 直接读 latest_scores.csv（更快）
 ```
 
-技术细节见 [ARCHITECTURE.md](./ARCHITECTURE.md)。
+**Space 不训练**，只加载你上传的模型与 `experiments/notebook_workflow.yaml` 里的参数。
 
 ---
 
-## 测试步骤（推荐顺序）
+## 推理包清单（§7 后应全部存在）
 
-### 1. 环境
-
-```bash
-cd ashare-strategy-demo
-python3 -m venv .venv && source .venv/bin/activate
-pip install -r requirements-quantlab.txt
-jupyter lab notebooks/01_quantlab_research_cockpit.ipynb
-```
-
-### 2. Notebook 全流程
-
-| 步骤 | 章节 | 检查点 |
-|------|------|--------|
-| 配置 | §1 | 打印 `workflow config saved` |
-| 数据 | §2 | `dataset` 行数 > 0；有缓存时几秒内完成（见 `USE_PANEL_CACHE`） |
-| 回测 | §4 | `wf_summary` 有输出 |
-| 深度 | §6 | `RUN_PATCHTST=True` 时 `patch_result` 非空 |
-| 对比 | §6b | leaderboard 表 |
-| 发布 | §7 | `artifacts 已固化` |
-| 推送 | §8 | 可选 `RUN_GIT_PUSH=True` |
-
-建议：**Kernel → Restart and Run All**（首次耗时会较长）。
-
-### 3. 本地自检
-
-```bash
-ls artifacts/scores/latest_scores.csv
-ls artifacts/production_manifest.json
-python -c "import pandas as pd; print(pd.read_csv('artifacts/scores/latest_scores.csv')['model_action'].value_counts())"
-```
-
-### 4. 上传模型权重（Space 在线推理必需）
-
-`.pkl` / `.pt` **不能** `git push` 到 Space，需用 Hub API：
-
-```bash
-export HF_TOKEN=hf_xxx   # Write 权限
-python scripts/push_artifacts_to_hub.py
-```
-
-或在 notebook §1 设 `RUN_HUB_UPLOAD=True` 后跑 §8。
-
-Space 会对 **CSV 里没有的任意股票** 拉行情 → 算特征 → 用已上传模型在线打分（首次约 10–30 秒/只）。
-
-### 5. Space 验证
-
-推送 CSV + 模型后打开 Space → 输入未在大池里的股票（如 600329）→ 一键分析 → 应出现模型分/排名/建议。
-
----
-
-## CLI（无 Jupyter 时）
-
-需先跑过 notebook **§1**（生成 `notebook_workflow.yaml`），或：
-
-```bash
-python scripts/publish_to_space.py --ignore-yaml --pool 大池 --train-patchtst
-```
-
-| 命令 | 作用 |
+| 文件 | 作用 |
 |------|------|
-| `publish_to_space.py` | 完整训练+融合 |
-| `publish_to_space.py --refresh-only` | 只刷新分数 |
-| `publish_to_space.py --download-only` | 只拉数据建缓存 |
-| `publish_to_space.py --push` | git push |
-| `update_latest_scores.py` | 同 `--refresh-only` |
+| `artifacts/models/current_model.pkl` | Tabular 模型（Hub 上传） |
+| `artifacts/models/patchtst_bundle.pt` | PatchTST 权重（Hub 上传） |
+| `artifacts/models/feature_columns.json` | 特征列 |
+| `experiments/notebook_workflow.yaml` | §1 保存的训练/融合参数 |
+| `experiments/sector_map.yaml` | 行业标签 |
+| `experiments/mom_dormant_awakening.yaml` | 唤醒规则特征 |
+| `artifacts/production_manifest.json` | 版本说明 + 参数快照 |
+| `artifacts/scores/latest_scores.csv` | 大池预计算分（可选加速） |
+
+检查：
+
+```bash
+python3 -c "from quantlab.space_bundle import validate_inference_bundle; print(validate_inference_bundle())"
+```
 
 ---
 
-## 配置文件
+## Notebook 步骤（推荐）
 
-| 文件 | 谁写 | 用途 |
+| 步骤 | 章节 | 说明 |
 |------|------|------|
-| `experiments/notebook_workflow.yaml` | notebook §1 | CLI/CI 复现参数 |
-| `experiments/my_portfolio.yaml` | 你 | 持仓/关注列表 |
-| `experiments/universe_large_pool.yaml` | 你 | 训练大池 |
-| `experiments/mom_dormant_awakening.yaml` | 你 | 个人策略规则 |
+| 配置 | §1 | `persist_notebook_config` → 生成 `notebook_workflow.yaml` |
+| 数据 | §2 | `USE_PANEL_CACHE=True` 有缓存时很快 |
+| 训练 | §4–§6 | walk-forward + PatchTST |
+| 导出 | §7 | `finalize_publish_from_notebook` → 保存 pkl/pt/manifest |
+| 发布 | §8 | `RUN_GIT_PUSH=True` **且** `RUN_HUB_UPLOAD=True` |
+
+§8 会调用 `push_artifacts_to_space(git_push=..., hub_upload=...)`，缺文件会直接报错。
+
+---
+
+## 终端发布（无 Jupyter）
+
+```bash
+# 需已存在 experiments/notebook_workflow.yaml（先跑过 notebook §1）
+export HF_TOKEN=你的Write令牌
+
+# 完整训练 + 发布（或 --refresh-only 只刷新分数）
+python3 scripts/publish_to_space.py --push --hub-upload
+
+# 仅上传推理包（§7 已跑过）
+python3 scripts/push_artifacts_to_hub.py
+```
+
+`git push` 前若远程有新提交：`git stash -u` → `git pull --rebase origin main` → `git push origin main` → `git stash pop`
+
+---
+
+## 常见问题
+
+**Q：随意输入股票仍是 NaN？**  
+A：① `8d0ad3b` 及之后的 `quantlab/online_scoring.py` 等代码是否已 `git push`；② `push_artifacts_to_hub.py` 是否上传了 pkl/pt；③ Space 重建是否完成（看 Logs）。
+
+**Q：为什么不能只 git push 模型？**  
+A：HF Space 拒绝 git 里的二进制 `.pt`，必须用 Hub API（§8 `RUN_HUB_UPLOAD` 或 `push_artifacts_to_hub.py`）。
+
+**Q：CSV 和大池的关系？**  
+A：CSV 是训练池的批量结果；不在池里的股票走在线推理，用的仍是同一套 pkl/pt + yaml 配置。
 
 ---
 
 ## 已删除的冗余入口
 
-不再使用：`local_workflow.py`、`train_experiment.py`、`train_local.sh`、`run_walk_forward.py`。  
-避免与 notebook 双轨并行造成「改了 notebook 但 CLI 没同步」。
+`local_workflow.py`、`train_experiment.py`、`train_local.sh`、`run_walk_forward.py` — 统一用 notebook §1–§8。
