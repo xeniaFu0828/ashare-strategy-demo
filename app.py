@@ -3416,7 +3416,17 @@ def analyze_one_asset(
         )
 
     news_adjust = float(news_signal["news_score"]) * 10.0
-    quantlab_row = load_quantlab_scores().get(symbol)
+    try:
+        from quantlab.online_scoring import get_quantlab_score_row
+
+        quantlab_row = get_quantlab_score_row(
+            symbol,
+            cached_scores=load_quantlab_scores(),
+            end_date=end_date,
+        )
+    except Exception as exc:
+        print(f"[quantlab] 模型分获取失败 {symbol}: {exc}", flush=True)
+        quantlab_row = load_quantlab_scores().get(symbol)
     final_score, model_meta = blend_decision_score(
         technical_score=technical_score,
         score_parts=score_parts,
@@ -4685,4 +4695,11 @@ with gr.Blocks(title="A股/ETF 智能持仓助手") as demo:
 
 
 if __name__ == "__main__":
-    demo.launch()
+    import os
+
+    # Gradio 6 在 HF Space 默认 SSR 会检测 localhost 并抛 ValueError；关闭 SSR 即可稳定部署
+    demo.launch(
+        server_name="0.0.0.0",
+        server_port=int(os.environ.get("PORT", "7860")),
+        ssr_mode=False,
+    )
