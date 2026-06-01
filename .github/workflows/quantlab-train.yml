@@ -1,10 +1,8 @@
 # 手动触发：GitHub → Actions → Run Quant Lab Training → Run workflow
 #
-# 需要在仓库 Settings → Secrets → Actions 里配置：
-#   HF_TOKEN  — Hugging Face Write Token（用于上传 artifacts 到 Space）
-#
-# 可选 Secrets：
-#   HF_SPACE_REPO_ID — 默认 xeniafu/ashare-strategy-demo
+# Secrets（Settings → Secrets → Actions）：
+#   HF_TOKEN          — Hugging Face Write Token（push_to_hub=true 时必填）
+#   HF_SPACE_REPO_ID  — 可选，默认 xeniafu/ashare-strategy-demo
 
 name: Run Quant Lab Training
 
@@ -14,22 +12,27 @@ on:
       pool:
         description: "方向预设（experiments/universe_presets.yaml）"
         required: true
-        default: "混合候选"
+        default: "大池"
         type: string
       symbols:
-        description: "额外代码，逗号分隔（可与 pool 合并）"
+        description: "额外代码，逗号分隔"
         required: false
         default: ""
         type: string
-      skip_download:
-        description: "跳过下载（仅 self-hosted/已带 data_cache 时有效；GitHub 云端默认无缓存）"
+      max_symbols:
+        description: "股票池上限"
         required: false
-        default: false
+        default: "187"
+        type: string
+      train_patchtst:
+        description: "训练 PatchTST（较慢，需 torch）"
+        required: false
+        default: true
         type: boolean
       push_to_hub:
-        description: "训练完成后上传到 Hugging Face Space（需 HF_TOKEN Secret）"
+        description: "训练完成后上传到 Hugging Face Space"
         required: false
-        default: false
+        default: true
         type: boolean
 
 concurrency:
@@ -39,7 +42,7 @@ concurrency:
 jobs:
   train-and-push:
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 120
 
     steps:
       - name: Checkout
@@ -59,30 +62,27 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements-quantlab.txt
 
-      - name: Run Quant Lab workflow
-        run: |
-          CMD=(python scripts/local_workflow.py --pool "${{ inputs.pool }}")
-          if [ -n "${{ inputs.symbols }}" ]; then
-            CMD+=(--symbols "${{ inputs.symbols }}")
-          fi
-          if [ "${{ inputs.skip_download }}" = "true" ]; then
-            CMD+=(--skip-download)
-          fi
-          echo "Running: ${CMD[*]}"
-          "${CMD[@]}"
-
-      - name: Upload artifacts to Hugging Face Space
-        if: inputs.push_to_hub
+      - name: Publish fusion bundle (QuantLab → artifacts / HF Space)
         env:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
           HF_SPACE_REPO_ID: ${{ secrets.HF_SPACE_REPO_ID }}
         run: |
-          if [ -z "$HF_TOKEN" ]; then
-            echo "::error::push_to_hub=true 时需要 GitHub Secret: HF_TOKEN"
-            exit 1
+          CMD=(python scripts/publish_to_space.py --ignore-yaml --pool "${{ inputs.pool }}" --max-symbols "${{ inputs.max_symbols }}")
+          if [ -n "${{ inputs.symbols }}" ]; then
+            CMD+=(--symbols "${{ inputs.symbols }}")
           fi
-          python scripts/push_artifacts_to_hub.py \
-            --commit-message "CI: Quant Lab train (${{ inputs.pool }}, $(date -u +%Y-%m-%d))"
+          if [ "${{ inputs.train_patchtst }}" = "true" ]; then
+            CMD+=(--train-patchtst)
+          fi
+          if [ "${{ inputs.push_to_hub }}" = "true" ]; then
+            if [ -z "$HF_TOKEN" ]; then
+              echo "::error::push_to_hub=true 时需要 GitHub Secret: HF_TOKEN"
+              exit 1
+            fi
+            CMD+=(--hub-upload)
+          fi
+          echo "Running: ${CMD[*]}"
+          "${CMD[@]}"
 
       - name: Upload workflow artifacts (backup)
         if: always()
@@ -91,6 +91,10 @@ jobs:
           name: quantlab-${{ github.run_id }}
           path: |
             artifacts/scores/latest_scores.csv
+            artifacts/production_manifest.json
             artifacts/reports/latest_model_report.json
             artifacts/backtests/walk_forward_result.csv
+            artifacts/models/current_model.pkl
+            artifacts/models/patchtst_bundle.pt
+            artifacts/models/feature_columns.json
           if-no-files-found: ignore

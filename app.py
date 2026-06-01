@@ -892,6 +892,25 @@ def environment_diagnosis():
     if get_hf_token() or is_hf_space_runtime():
         result["news_llm_probe"] = probe_hf_llm_chat()
 
+    try:
+        from quantlab.online_scoring import online_scoring_enabled
+        from quantlab.space_bundle import validate_inference_bundle
+
+        missing, present = validate_inference_bundle()
+        result["quantlab_inference"] = {
+            "online_scoring_enabled": online_scoring_enabled(),
+            "bundle_ok": not missing,
+            "missing_required_files": missing,
+            "present_files": sorted(present),
+            "note": "QuantLab 量化模型与新闻/推荐 LLM 是两条独立链路；任一链路失败时另一条仍可工作。",
+        }
+    except Exception as e:
+        result["quantlab_inference"] = {
+            "bundle_ok": False,
+            "error_type": type(e).__name__,
+            "error": str(e),
+        }
+
     test_url("test_huggingface_network", "https://huggingface.co")
     test_url("test_hf_router", "https://router.huggingface.co")
     test_url("test_eastmoney_base", "https://push2his.eastmoney.com")

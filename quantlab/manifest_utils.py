@@ -62,6 +62,16 @@ def bootstrap_manifest_from_artifacts(
         except Exception:
             pass
 
+    try:
+        from quantlab.space_bundle import enrich_production_manifest
+
+        payload = enrich_production_manifest(
+            payload,
+            patchtst_included=payload.get("patchtst_included"),
+        )
+    except Exception:
+        pass
+
     MANIFEST_PATH.parent.mkdir(parents=True, exist_ok=True)
     MANIFEST_PATH.write_text(
         json.dumps(payload, ensure_ascii=False, indent=2),

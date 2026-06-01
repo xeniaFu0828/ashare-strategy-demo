@@ -11,10 +11,11 @@ pretrained time-series foundation models
 + dormant awakening strategy rules
 + walk-forward quality gate
 → latest_scores.csv
+→ inference bundle (pkl / pt / yaml / manifest)
 → Hugging Face Space front end
 ```
 
-The important boundary is: foundation models are candidates, not automatic truth. They must beat or complement the tabular baseline before being allowed into `artifacts/scores/latest_scores.csv`.
+The important boundary is: foundation models are candidates, not automatic truth. They must beat or complement the tabular baseline before being allowed into the production inference bundle.
 
 ## Research Findings
 
@@ -62,6 +63,7 @@ Only export a model to Space when all are true:
 3. top-k spread is positive after costs
 4. model source is written to latest_scores.csv
 5. notebook result is reviewed by you
+6. inference bundle passes `scripts/check_space_bundle.py --remote`
 ```
 
 ## Implementation Phases
@@ -71,7 +73,8 @@ Only export a model to Space when all are true:
 - Use `notebooks/01_quantlab_research_cockpit.ipynb` as the research UI.
 - Use tabular QuantLab baseline as production-safe score.
 - Include DDE/dynamics features by default.
-- Keep PatchTST and foundation models in research mode.
+- Keep PatchTST weight conservative unless it improves RankIC / top-bottom spread.
+- Keep foundation models in benchmark mode until they beat or complement the QuantLab baseline.
 
 ### Phase 2: Foundation Benchmarks
 
@@ -82,7 +85,7 @@ Only export a model to Space when all are true:
 ### Phase 3: Fine-tuning
 
 - Fine-tune TimesFM or MOMENT adapters only if zero-shot has useful signal.
-- Keep foundation model weights/adapters out of the Space front end; only publish `latest_scores.csv`.
+- Promote adapters or neural weights to Space only after the same bundle checks as PatchTST: manifest, feature contract, rollback path, and remote validation.
 
 ### Phase 4: Advanced Dynamics
 
