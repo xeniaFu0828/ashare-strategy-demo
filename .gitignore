@@ -30,6 +30,8 @@ data_cache/**/*.json
 artifacts/models/*.pkl
 artifacts/models/*.joblib
 artifacts/models/*.pt
+!artifacts/models/current_model.pkl
+!artifacts/models/patchtst_bundle.pt
 
 # --- 个人自选（每人不同）---
 experiments/my_watchlist.txt

@@ -36,12 +36,12 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> None:
     args = parse_args()
-    token = os.environ.get("HF_TOKEN", "").strip()
-    if not token:
-        print("错误：请设置环境变量 HF_TOKEN（Write 权限）", file=sys.stderr)
-        sys.exit(1)
+    from huggingface_hub import HfApi, get_token
 
-    from huggingface_hub import HfApi
+    token = os.environ.get("HF_TOKEN", "").strip() or (get_token() or "").strip()
+    if not token:
+        print("错误：请设置环境变量 HF_TOKEN，或先运行 `hf auth login`。", file=sys.stderr)
+        sys.exit(1)
 
     missing, _ = validate_inference_bundle()
     if missing:
@@ -70,6 +70,19 @@ def main() -> None:
 
     if not uploaded:
         print("错误：没有可上传的文件，请先完成训练。", file=sys.stderr)
+        sys.exit(1)
+
+    remote_files = set(api.list_repo_files(args.repo_id, repo_type="space"))
+    missing_remote = [rel for rel in uploaded if rel not in remote_files]
+    if missing_remote:
+        print("错误：以下文件本地存在但上传后仍未出现在 Space 仓库：", file=sys.stderr)
+        for rel in missing_remote:
+            print(f"  - {rel}", file=sys.stderr)
+        print(
+            "请检查 .gitignore 是否把推理包文件忽略；"
+            "current_model.pkl / patchtst_bundle.pt 必须有明确例外。",
+            file=sys.stderr,
+        )
         sys.exit(1)
 
     print(f"已上传 {len(uploaded)} 个文件 → https://huggingface.co/spaces/{args.repo_id}")
