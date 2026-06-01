@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Dict, Generator, List, Tuple
+from typing import Dict, Generator, List, Optional, Tuple
 
 import numpy as np
 import pandas as pd
@@ -63,20 +63,40 @@ class BacktestAgent:
         val = df[(dates >= split.val_start) & (dates <= split.val_end)].copy()
         return train, val
 
+    @staticmethod
+    def realized_return_column(label_column: str, df: pd.DataFrame) -> str:
+        if label_column.endswith("_5") and "future_ret_5" in df.columns:
+            return "future_ret_5"
+        if label_column.endswith("_20") and "future_ret_20" in df.columns:
+            return "future_ret_20"
+        if "future_ret_10" in df.columns:
+            return "future_ret_10"
+        if label_column in df.columns:
+            return label_column
+        raise ValueError(f"找不到可用于回测收益的列：{label_column}")
+
     def evaluate_window(
         self,
         train_df: pd.DataFrame,
         val_df: pd.DataFrame,
         label_column: str,
         model_names: List[str],
+        feature_columns: Optional[List[str]] = None,
     ) -> Dict:
         if len(train_df) < MIN_TRAIN_ROWS or val_df.empty:
             return {"skipped": True}
 
-        model, _ = self.model_agent.compare_models(train_df, val_df, label_column, model_names)
+        model, _ = self.model_agent.compare_models(
+            train_df,
+            val_df,
+            label_column,
+            model_names,
+            feature_columns=feature_columns,
+        )
         preds = model.predict(val_df)
         labels = val_df[label_column]
-        ic = rank_ic(pd.Series(preds), labels)
+        ic = rank_ic(pd.Series(preds, index=labels.index), labels)
+        return_col = self.realized_return_column(label_column, val_df)
 
         daily_rows = []
         cost_rate = COMMISSION_RATE + SLIPPAGE_RATE
@@ -88,14 +108,14 @@ class BacktestAgent:
             top = day_df.head(TOP_K)
             if top.empty:
                 continue
-            gross = float(top[label_column].mean())
+            gross = float(pd.to_numeric(top[return_col], errors="coerce").mean())
             turnover = 1.0
             net = gross - cost_rate * turnover
             daily_rows.append({
                 "date": dt,
                 "gross_return": gross,
                 "net_return": net,
-                "rank_ic": rank_ic(top["pred"], top[label_column]),
+                "rank_ic": rank_ic(day_df["pred"], day_df[label_column]),
                 "top_symbols": ",".join(top["symbol"].astype(str).tolist()),
             })
 
@@ -114,6 +134,7 @@ class BacktestAgent:
             "max_drawdown": max_dd,
             "hit_rate": float((curve["net_return"] > 0).mean()),
             "model": model.name,
+            "return_column": return_col,
             "val_rows": int(len(val_df)),
         }
 
@@ -122,13 +143,20 @@ class BacktestAgent:
         dataset: pd.DataFrame,
         label_column: str,
         model_names: List[str],
+        feature_columns: Optional[List[str]] = None,
     ) -> Tuple[pd.DataFrame, Dict]:
         windows = list(self.iter_walk_forward_windows(dataset["date"]))
         rows = []
 
         for idx, split in enumerate(windows):
             train_df, val_df = self.slice_window(dataset, split)
-            result = self.evaluate_window(train_df, val_df, label_column, model_names)
+            result = self.evaluate_window(
+                train_df,
+                val_df,
+                label_column,
+                model_names,
+                feature_columns=feature_columns,
+            )
             if result.get("skipped"):
                 continue
             rows.append({
@@ -178,6 +206,7 @@ class BacktestAgent:
         label_column: str,
         model_names: List[str],
         cutoff_date: pd.Timestamp | None = None,
+        feature_columns: Optional[List[str]] = None,
     ) -> TrainedModel:
         df = dataset.copy()
         if cutoff_date is not None:
@@ -185,13 +214,22 @@ class BacktestAgent:
 
         train_df = df.dropna(subset=[label_column]).sort_values("date")
         if len(train_df) < MIN_TRAIN_ROWS:
-            return self.model_agent.fit(train_df, label_column, model_names[0])
+            return self.model_agent.fit(train_df, label_column, model_names[0], feature_columns=feature_columns)
 
         split_idx = max(int(len(train_df) * 0.8), MIN_TRAIN_ROWS)
         train_part = train_df.iloc[:split_idx]
         val_part = train_df.iloc[split_idx:] if split_idx < len(train_df) else train_df.tail(50)
 
         best_name, _ = self.model_agent.compare_models(
-            train_part, val_part, label_column, model_names
+            train_part,
+            val_part,
+            label_column,
+            model_names,
+            feature_columns=feature_columns,
         )
-        return self.model_agent.fit(train_df, label_column, best_name.name)
+        return self.model_agent.fit(
+            train_df,
+            label_column,
+            best_name.name,
+            feature_columns=feature_columns,
+        )

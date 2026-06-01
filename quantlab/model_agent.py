@@ -10,7 +10,12 @@ from sklearn.linear_model import LogisticRegression, Ridge
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import StandardScaler
 
-from quantlab.config import FEATURE_COLUMNS
+from quantlab.config import DYNAMICS_FEATURE_COLUMNS, FEATURE_COLUMNS, SECTOR_FEATURE_COLUMNS
+
+try:
+    from quantlab.dormant_awakening_features import DORMANT_FEATURE_COLUMNS
+except ImportError:
+    DORMANT_FEATURE_COLUMNS = []
 from quantlab.utils import model_pred_to_score
 
 
@@ -51,26 +56,26 @@ class ModelAgent:
         ),
     }
 
-    def build(self, model_name: str, label_column: str) -> TrainedModel:
+    def build(
+        self,
+        model_name: str,
+        label_column: str,
+        feature_columns: Optional[List[str]] = None,
+    ) -> TrainedModel:
         if model_name not in self.MODEL_BUILDERS:
             raise ValueError(f"未知模型：{model_name}")
 
         estimator = self.MODEL_BUILDERS[model_name]()
-        if model_name == "logistic":
-            pipeline = Pipeline([
-                ("scaler", StandardScaler()),
-                ("model", estimator),
-            ])
-        else:
-            pipeline = Pipeline([
-                ("scaler", StandardScaler()),
-                ("model", estimator),
-            ])
+        pipeline = Pipeline([
+            ("scaler", StandardScaler()),
+            ("model", estimator),
+        ])
 
+        cols = feature_columns or list(FEATURE_COLUMNS)
         return TrainedModel(
             name=model_name,
             pipeline=pipeline,
-            feature_columns=list(FEATURE_COLUMNS),
+            feature_columns=cols,
             label_column=label_column,
         )
 
@@ -79,8 +84,10 @@ class ModelAgent:
         train_df: pd.DataFrame,
         label_column: str,
         model_name: str,
+        feature_columns: Optional[List[str]] = None,
     ) -> TrainedModel:
-        model = self.build(model_name, label_column)
+        resolved = self.resolve_feature_columns(train_df, feature_columns)
+        model = self.build(model_name, label_column, feature_columns=resolved)
         x, y = self._xy(train_df, model.feature_columns, label_column)
 
         if model_name == "logistic":
@@ -90,6 +97,21 @@ class ModelAgent:
             model.pipeline.fit(x, y)
 
         return model
+
+    @staticmethod
+    def resolve_feature_columns(
+        df: pd.DataFrame,
+        feature_columns: Optional[List[str]] = None,
+    ) -> List[str]:
+        if feature_columns:
+            return [c for c in feature_columns if c in df.columns]
+        cols = (
+            list(FEATURE_COLUMNS)
+            + list(SECTOR_FEATURE_COLUMNS)
+            + list(DYNAMICS_FEATURE_COLUMNS)
+            + list(DORMANT_FEATURE_COLUMNS)
+        )
+        return [c for c in cols if c in df.columns]
 
     def _xy(
         self, df: pd.DataFrame, feature_columns: List[str], label_column: str
@@ -106,6 +128,7 @@ class ModelAgent:
         val_df: pd.DataFrame,
         label_column: str,
         model_names: List[str],
+        feature_columns: Optional[List[str]] = None,
     ) -> Tuple[TrainedModel, pd.DataFrame]:
         from quantlab.utils import rank_ic
 
@@ -114,10 +137,10 @@ class ModelAgent:
         best_ic = -np.inf
 
         for name in model_names:
-            model = self.fit(train_df, label_column, name)
+            model = self.fit(train_df, label_column, name, feature_columns=feature_columns)
             preds = model.predict(val_df)
             labels = val_df[label_column]
-            ic = rank_ic(pd.Series(preds), labels)
+            ic = rank_ic(pd.Series(preds, index=labels.index), labels)
             rows.append({"model": name, "val_rank_ic": ic})
             if np.isfinite(ic) and ic > best_ic:
                 best_ic = ic
@@ -125,5 +148,5 @@ class ModelAgent:
 
         report = pd.DataFrame(rows).sort_values("val_rank_ic", ascending=False)
         if best_model is None:
-            best_model = self.fit(train_df, label_column, model_names[0])
+            best_model = self.fit(train_df, label_column, model_names[0], feature_columns=feature_columns)
         return best_model, report

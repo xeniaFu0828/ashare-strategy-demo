@@ -216,20 +216,45 @@ class DataAgent:
         start_date: str,
         end_date: str,
         adjust_label: str,
+        *,
+        verbose: bool = True,
+        fetch_delay_seconds: float = 0.15,
     ) -> pd.DataFrame:
+        start_date = normalize_date(start_date)
+        end_date = normalize_date(end_date)
         frames = []
         errors = []
+        n = len(universe)
 
-        for symbol in universe:
+        for i, symbol in enumerate(universe, start=1):
+            cache_path = self._cache_path(symbol, start_date, end_date, adjust_label)
+            from_cache = cache_path.exists()
+            if verbose:
+                tag = "缓存" if from_cache else "下载"
+                print(f"[{i}/{n}] {symbol} {tag} …", flush=True)
+            t0 = time.time()
             try:
                 df = self.fetch_daily(symbol, start_date, end_date, adjust_label)
                 frames.append(df)
+                if verbose:
+                    src = df.attrs.get("source", "?") if hasattr(df, "attrs") else "?"
+                    print(f"    ✓ {len(df)} 行  {time.time() - t0:.1f}s  ({src})", flush=True)
+                if not from_cache and fetch_delay_seconds > 0:
+                    time.sleep(fetch_delay_seconds)
             except Exception as exc:
                 errors.append({"symbol": symbol, "error": str(exc)})
+                if verbose:
+                    print(f"    ✗ {exc}", flush=True)
 
         if not frames:
             raise RuntimeError(f"面板数据为空，错误：{errors}")
 
         panel = pd.concat(frames, ignore_index=True)
         panel.attrs["fetch_errors"] = errors
+        if verbose:
+            print(
+                f"面板完成：{len(frames)}/{n} 只成功，"
+                f"失败 {len(errors)} 只，共 {len(panel)} 行",
+                flush=True,
+            )
         return panel

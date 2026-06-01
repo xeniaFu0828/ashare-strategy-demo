@@ -33,11 +33,32 @@ FEATURE_COLUMNS: List[str] = [
     "price_position_20", "price_position_60",
 ]
 
+# 同行业/赛道同步特征（训练大池时启用）
+SECTOR_FEATURE_COLUMNS: List[str] = [
+    "sector_ret_5", "sector_ret_10", "sector_ret_20",
+    "rel_ret_5", "rel_ret_10", "rel_ret_20",
+    "sector_rank_10", "sector_rank_20",
+    "sector_volume_ratio_20",
+]
+
+try:
+    from quantlab.dynamics_features import DYNAMICS_FEATURE_COLUMNS
+except ImportError:
+    DYNAMICS_FEATURE_COLUMNS = []
+
 LABEL_COLUMNS: List[str] = [
-    "future_ret_5", "future_ret_10", "future_ret_20", "target_rank_10",
+    "future_ret_5", "future_ret_10", "future_ret_20",
+    "target_rank_10", "target_rank_10_sector",
+    "target_awakening_rank",
 ]
 
 DEFAULT_LABEL = "target_rank_10"
+DEFAULT_LABEL_SECTOR = "target_rank_10_sector"
+
+# 分层训练：每个 sector 至少多少只股票才单独训子模型
+MIN_SYMBOLS_PER_SECTOR = 4
+LARGE_POOL_MAX_SYMBOLS = 200
+LARGE_POOL_NAMES = frozenset({"大池", "大池动态"})
 DEFAULT_HORIZON = 10
 
 # walk-forward
@@ -73,7 +94,13 @@ class ExperimentConfig:
     start_date: str = "20180101"
     end_date: str = ""
     label: str = DEFAULT_LABEL
+    sector_label: str = DEFAULT_LABEL_SECTOR
     models: List[str] = field(
-        default_factory=lambda: ["ridge", "logistic", "random_forest", "hist_gradient_boosting"]
+        default_factory=lambda: ["ridge", "random_forest", "hist_gradient_boosting"]
     )
+    use_sector_features: bool = True
+    use_dynamics_features: bool = True
+    use_dormant_awakening_features: bool = True
+    hierarchical_training: bool = True
+    awakening_config_path: str = ""
     data: DataConfig = field(default_factory=DataConfig)

@@ -3,11 +3,18 @@ from __future__ import annotations
 import numpy as np
 import pandas as pd
 
-from quantlab.config import FEATURE_COLUMNS
+from quantlab.config import FEATURE_COLUMNS, SECTOR_FEATURE_COLUMNS
+from quantlab.dynamics_features import add_dynamics_features
 
 
 class FeatureAgent:
-    def add_features(self, df: pd.DataFrame) -> pd.DataFrame:
+    def add_features(
+        self,
+        df: pd.DataFrame,
+        *,
+        with_sector: bool = True,
+        with_dynamics: bool = True,
+    ) -> pd.DataFrame:
         out = df.sort_values(["symbol", "date"]).copy()
         out["daily_return"] = out.groupby("symbol")["close"].pct_change().fillna(0.0)
 
@@ -59,8 +66,53 @@ class FeatureAgent:
             out[col] = (out["close"] - low_n) / (high_n - low_n + 1e-12)
 
         out = out.replace([np.inf, -np.inf], np.nan)
+
+        if with_sector and "sector" in out.columns:
+            out = self._add_sector_features(out)
+
+        if with_dynamics:
+            out = add_dynamics_features(out)
+
         return out
 
-    def feature_matrix(self, df: pd.DataFrame) -> pd.DataFrame:
-        cols = [c for c in FEATURE_COLUMNS if c in df.columns]
+    def _add_sector_features(self, df: pd.DataFrame) -> pd.DataFrame:
+        out = df.copy()
+        sector_key = out["sector"].fillna("未分类").astype(str)
+
+        for window in (5, 10, 20):
+            ret_col = f"ret_{window}"
+            if ret_col not in out.columns:
+                continue
+            sector_ret = (
+                out.groupby(["date", sector_key])[ret_col]
+                .transform("mean")
+            )
+            out[f"sector_ret_{window}"] = sector_ret
+            out[f"rel_ret_{window}"] = out[ret_col] - sector_ret
+
+        if "ret_10" in out.columns:
+            out["sector_rank_10"] = (
+                out.groupby(["date", sector_key])["ret_10"]
+                .rank(pct=True, method="average")
+            )
+        if "ret_20" in out.columns:
+            out["sector_rank_20"] = (
+                out.groupby(["date", sector_key])["ret_20"]
+                .rank(pct=True, method="average")
+            )
+
+        if "volume_ratio_20" in out.columns:
+            out["sector_volume_ratio_20"] = (
+                out.groupby(["date", sector_key])["volume_ratio_20"]
+                .transform("mean")
+            )
+
+        out = out.replace([np.inf, -np.inf], np.nan)
+        return out
+
+    def feature_matrix(self, df: pd.DataFrame, *, include_sector: bool = True) -> pd.DataFrame:
+        cols = list(FEATURE_COLUMNS)
+        if include_sector:
+            cols.extend(SECTOR_FEATURE_COLUMNS)
+        cols = [c for c in cols if c in df.columns]
         return df[cols].copy()

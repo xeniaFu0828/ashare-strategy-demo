@@ -20,6 +20,18 @@ class LabelAgent:
         median_10 = out.groupby("date")["future_ret_10"].transform("median")
         out["target_rank_10"] = out["future_ret_10"] - median_10
 
+        if "sector" in out.columns:
+            sector_key = out["sector"].fillna("未分类").astype(str)
+            median_sector = out.groupby(["date", sector_key])["future_ret_10"].transform("median")
+            out["target_rank_10_sector"] = out["future_ret_10"] - median_sector
+
+        # 与规则唤醒分对齐：高 future_ret_10 且当日规则分高 → 正标签
+        if "aw_rule_score" in out.columns:
+            aw_norm = out["aw_rule_score"] / 100.0
+            out["target_awakening_rank"] = (
+                out["future_ret_10"] - median_10 + 0.15 * aw_norm
+            )
+
         out = out.replace([np.inf, -np.inf], np.nan)
         return out
 

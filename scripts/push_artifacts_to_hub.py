@@ -12,16 +12,22 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+# 大文件（.pkl / .pt）须走 Hub API，不能 git push 到 Space
 ARTIFACT_PATHS = [
     "artifacts/scores/latest_scores.csv",
     "artifacts/production_manifest.json",
     "artifacts/reports/latest_model_report.json",
     "artifacts/backtests/walk_forward_result.csv",
-    "artifacts/models/current_model.pkl",
     "artifacts/models/feature_columns.json",
     "artifacts/models/decision_rules.json",
     "artifacts/models/sector_models_manifest.json",
     "experiments/my_portfolio.yaml",
+    "experiments/notebook_workflow.yaml",
+]
+
+MODEL_PATHS = [
+    "artifacts/models/current_model.pkl",
+    "artifacts/models/patchtst_bundle.pt",
 ]
 
 
@@ -50,8 +56,9 @@ def main() -> None:
     from huggingface_hub import HfApi
 
     api = HfApi(token=token)
+    msg = args.commit_message or "CI: update Quant Lab artifacts"
     uploaded = []
-    for rel in ARTIFACT_PATHS:
+    for rel in ARTIFACT_PATHS + MODEL_PATHS:
         path = ROOT / rel
         if not path.is_file():
             print(f"跳过（不存在）: {rel}")
@@ -61,7 +68,7 @@ def main() -> None:
             path_in_repo=rel,
             repo_id=args.repo_id,
             repo_type="space",
-            commit_message=args.commit_message or "CI: update Quant Lab artifacts",
+            commit_message=msg,
         )
         uploaded.append(rel)
         print(f"✓ {rel}")

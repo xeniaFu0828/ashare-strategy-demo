@@ -14,7 +14,7 @@ artifacts/production_manifest.json
 artifacts/models/current_model.pkl
 artifacts/models/patchtst_bundle.pt
 
-app.py（Hugging Face Space）                    ← 只读 artifacts + LLM 新闻
+app.py（Hugging Face Space）                    ← 读 CSV + 在线推理（任意标的）+ LLM 新闻
 ```
 
 技术细节见 [ARCHITECTURE.md](./ARCHITECTURE.md)。
@@ -54,9 +54,22 @@ ls artifacts/production_manifest.json
 python -c "import pandas as pd; print(pd.read_csv('artifacts/scores/latest_scores.csv')['model_action'].value_counts())"
 ```
 
-### 4. Space 验证
+### 4. 上传模型权重（Space 在线推理必需）
 
-推送后打开 Space →「从 my_portfolio.yaml 填入」→ 一键分析 → 看「模型建议」与页脚「QuantLab 模型评分版本」。
+`.pkl` / `.pt` **不能** `git push` 到 Space，需用 Hub API：
+
+```bash
+export HF_TOKEN=hf_xxx   # Write 权限
+python scripts/push_artifacts_to_hub.py
+```
+
+或在 notebook §1 设 `RUN_HUB_UPLOAD=True` 后跑 §8。
+
+Space 会对 **CSV 里没有的任意股票** 拉行情 → 算特征 → 用已上传模型在线打分（首次约 10–30 秒/只）。
+
+### 5. Space 验证
+
+推送 CSV + 模型后打开 Space → 输入未在大池里的股票（如 600329）→ 一键分析 → 应出现模型分/排名/建议。
 
 ---
 

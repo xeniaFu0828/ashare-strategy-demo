@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 import joblib
 import pandas as pd
@@ -64,11 +64,32 @@ class Registry:
         path.write_text(json.dumps(rules, ensure_ascii=False, indent=2), encoding="utf-8")
         return path
 
+    def save_sector_models(self, sector_models: Dict[str, TrainedModel]) -> Path:
+        manifest: Dict[str, str] = {}
+        for sector_name, sector_model in sector_models.items():
+            import re
+
+            slug = re.sub(r"[^\w\u4e00-\u9fff]+", "_", str(sector_name).strip())[:40] or "unknown"
+            model_name = f"sector_{slug}"
+            self.save_model(sector_model, name=model_name)
+            manifest[str(sector_name)] = model_name
+        path = MODELS_DIR / "sector_models_manifest.json"
+        path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+        return path
+
+    def load_sector_models_manifest(self) -> Dict[str, str]:
+        path = MODELS_DIR / "sector_models_manifest.json"
+        if not path.exists():
+            return {}
+        return json.loads(path.read_text(encoding="utf-8"))
+
     @staticmethod
     def build_scores_table(
         panel: pd.DataFrame,
         model: TrainedModel,
         technical_scores: Dict[str, float] | None = None,
+        sector_models: Optional[Dict[str, TrainedModel]] = None,
+        awakening_blend: Optional[Dict[str, float]] = None,
     ) -> pd.DataFrame:
         latest = (
             panel.sort_values("date")
@@ -76,9 +97,39 @@ class Registry:
             .tail(1)
             .reset_index(drop=True)
         )
-        preds = model.predict_score(latest)
         latest = latest.copy()
-        latest["model_score"] = preds
+
+        if sector_models and "sector" in latest.columns:
+            preds = []
+            for _, row in latest.iterrows():
+                sector = str(row.get("sector", ""))
+                sector_model = sector_models.get(sector)
+                frame = pd.DataFrame([row])
+                if sector_model is not None:
+                    preds.append(float(sector_model.predict_score(frame)[0]))
+                else:
+                    preds.append(float(model.predict_score(frame)[0]))
+            latest["model_score"] = preds
+        else:
+            latest["model_score"] = model.predict_score(latest)
+
+        if "aw_rule_score" in latest.columns:
+            latest["awakening_score"] = pd.to_numeric(latest["aw_rule_score"], errors="coerce")
+            if awakening_blend:
+                aw_w = float(awakening_blend.get("awakening_weight", 0.35))
+                m_w = float(awakening_blend.get("model_weight", 0.65))
+                ml_score = pd.to_numeric(latest["model_score"], errors="coerce")
+                latest["ml_score_raw"] = ml_score
+                latest["model_score"] = (aw_w * latest["awakening_score"] + m_w * ml_score).clip(0, 100)
+
+        latest["model_rank"] = (
+            pd.to_numeric(latest["model_score"], errors="coerce")
+            .rank(ascending=False, method="first")
+            .astype(int)
+        )
+        latest["universe_size"] = int(len(latest))
+        latest["model_source"] = model.name
+        latest["score_method"] = "quantlab_model_score"
 
         if technical_scores:
             latest["technical_score"] = latest["symbol"].map(technical_scores)
@@ -99,7 +150,13 @@ class Registry:
 
         latest["model_action"] = latest["final_score"].apply(score_to_action)
 
-        return latest[[
+        cols = [
             "symbol", "asset_type", "date",
             "model_score", "technical_score", "risk_score", "final_score", "model_action",
-        ]].rename(columns={"date": "score_date"})
+            "model_rank", "universe_size", "model_source", "score_method",
+        ]
+        if "awakening_score" in latest.columns:
+            cols.insert(4, "awakening_score")
+        if "ml_score_raw" in latest.columns:
+            cols.insert(5, "ml_score_raw")
+        return latest[[c for c in cols if c in latest.columns]].rename(columns={"date": "score_date"})
